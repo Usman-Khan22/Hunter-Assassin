@@ -16,11 +16,20 @@ constexpr Color Cool{207, 227, 245, 255};
 constexpr float OpeningDuration = 42;
 constexpr float StartupDuration = 2;
 constexpr float MaxCinematicStep = 0.05f;
-constexpr float MissionFade = 0.35f;
+constexpr float DockingDuration = 24.7f;
 constexpr Vector2 Park{1012, 566};
 constexpr Rectangle BackHit{110, 656, 300, 36};
 const char* const MenuItems[] = {
     "Enter Nexus-7", "Mission Intelligence", "Replay Transmission", "Abort Mission"
+};
+const char* const PauseItems[] = {
+    "Resume Mission", "Reinitialize Mission", "Mission Intelligence", "Return to Command"
+};
+const std::vector<CommLine> EmergencyLines{
+    {"Wraith? Can you hear me?", 11, 22},
+    {"I've unlocked your detention cell.", 12.7f, 24},
+    {"Recover Experiment 42 and reach the extraction airlock.", 14.5f, 26},
+    {"You have four minutes. You're our last chance.", 16.9f, 24}
 };
 const std::vector<CommLine> InterceptLines{
     {"Experiment 42 is stable.", 19.0f, 22},
@@ -50,6 +59,12 @@ float OpeningCue(float elapsed) {
 
 Rectangle MenuHit(int row) {
     return {96, 446.0f + row * 46, 380, 42};
+}
+
+// Give the researcher's completed last line an extra reading beat.
+float DockingCue(float elapsed) {
+    if (elapsed < 18.88f) return elapsed;
+    return fmaxf(18.88f, elapsed - 0.7f);
 }
 
 float InterferenceAmount(float t) {
@@ -114,7 +129,20 @@ void Cinematics::Go(Screen screen) {
     previousMouse_ = GetMousePosition();
 }
 
-void Cinematics::Update(float deltaTime) {
+void Cinematics::Pause() {
+    pauseSelection_ = 0;
+    Go(Screen::Paused);
+}
+
+bool Cinematics::TakeRestart() {
+    const bool requested = restartRequested_;
+    restartRequested_ = false;
+    return requested;
+}
+
+void Cinematics::Update(float deltaTime, bool escape, bool space) {
+    escape = escape || IsKeyPressed(KEY_ESCAPE);
+    space = space || IsKeyPressed(KEY_SPACE);
     // Discard the startup frame's initialization time and never catch up after a stall.
     if (firstUpdate_) {
         firstUpdate_ = false;
@@ -123,7 +151,7 @@ void Cinematics::Update(float deltaTime) {
     deltaTime = fminf(deltaTime, MaxCinematicStep);
     time_ += deltaTime;
     if (screen_ == Screen::Startup || screen_ == Screen::Opening) {
-        const bool skip = IsKeyPressed(KEY_SPACE) || IsKeyPressed(KEY_ESCAPE);
+        const bool skip = space || escape;
         if (skip || (screen_ == Screen::Opening && OpeningCue(time_) >= OpeningDuration)) {
             backdropTime_ = 0;
             starOffset_ = 0;
@@ -139,6 +167,12 @@ void Cinematics::Update(float deltaTime) {
     }
 
     backdropTime_ += deltaTime;
+    if (screen_ == Screen::Docking) {
+        if (space || escape || time_ >= DockingDuration) {
+            Go(Screen::Playing);
+        }
+        return;
+    }
     const Vector2 mouse = GetMousePosition();
     const bool mouseMoved = mouse.x != previousMouse_.x || mouse.y != previousMouse_.y;
     previousMouse_ = mouse;
@@ -146,30 +180,28 @@ void Cinematics::Update(float deltaTime) {
     const bool confirm = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER);
     if (screen_ == Screen::Intelligence) {
         backHovered_ = CheckCollisionPointRec(mouse, BackHit);
-        if (IsKeyPressed(KEY_ESCAPE) || confirm || (clicked && backHovered_)) Go(Screen::Menu);
+        if (escape || confirm || (clicked && backHovered_)) Go(briefingReturn_);
         return;
     }
 
-    if (startingMission_) {
-        entryFade_ += deltaTime;
-        if (entryFade_ >= MissionFade) {
-            startingMission_ = false;
-            entryFade_ = 0;
-            Go(Screen::Playing);
-        }
+    const bool paused = screen_ == Screen::Paused;
+    if (paused && escape) {
+        Go(Screen::Playing);
         return;
     }
+    int& selection = paused ? pauseSelection_ : menuSelection_;
 
     if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) {
-        menuSelection_ = (menuSelection_ + 3) % 4;
+        selection = (selection + 3) % 4;
     } else if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) {
-        menuSelection_ = (menuSelection_ + 1) % 4;
+        selection = (selection + 1) % 4;
     }
 
     bool clickedItem = false;
     for (int row = 0; row < 4; ++row) {
-        if ((mouseMoved || clicked) && CheckCollisionPointRec(mouse, MenuHit(row))) {
-            menuSelection_ = row;
+        const Rectangle hit = paused ? Rectangle{470, 312.0f + row * 45, 340, 41} : MenuHit(row);
+        if ((mouseMoved || clicked) && CheckCollisionPointRec(mouse, hit)) {
+            selection = row;
             clickedItem = clicked;
         }
     }
@@ -180,9 +212,24 @@ void Cinematics::Update(float deltaTime) {
     }
 
     if (!confirm && !clickedItem) return;
+    if (paused) {
+        if (selection == 0 || selection == 1) {
+            restartRequested_ = selection == 1;
+            Go(Screen::Playing);
+        } else if (selection == 2) {
+            briefingReturn_ = Screen::Paused;
+            backHovered_ = false;
+            Go(Screen::Intelligence);
+        } else {
+            menuSelection_ = 0;
+            Go(Screen::Menu);
+        }
+        return;
+    }
     if (menuSelection_ == 0) {
-        startingMission_ = true;
+        Go(Screen::Docking);
     } else if (menuSelection_ == 1) {
+        briefingReturn_ = Screen::Menu;
         backHovered_ = false;
         Go(Screen::Intelligence);
     } else if (menuSelection_ == 2) {
@@ -446,7 +493,6 @@ void Cinematics::DrawMenu() const {
     Text("DOCKING AUTHORIZATION AVAILABLE", 140, 658, 16, 1, Success, a, 0, Mono);
     Text("NEXUS-7 / ONLINE", 140, 682, 16, 1, Muted, a, 0, Mono);
     Text("UP / DOWN  SELECT     ENTER  CONFIRM", 1240, 682, 16, 1, Muted, a * 0.8f, 1, Mono);
-    if (startingMission_) DrawRectangle(0, 0, static_cast<int>(W), static_cast<int>(H), Fade01(BLACK, Win(entryFade_, 0, MissionFade)));
 }
 
 void Cinematics::DrawIntelligence() const {
@@ -472,7 +518,7 @@ void Cinematics::DrawIntelligence() const {
     }
     const char* keys[] = {"W A S D", "SPACE", "E", "Q", "L-SHIFT", "M", "ESC", "F3"};
     const char* actions[] = {"Movement", "Knife attack", "Interact", "Invisibility",
-                             "Speed boost", "Minimap", "Close terminal", "Debug overlay"};
+                             "Speed boost", "Minimap", "Pause / close terminal", "Debug overlay"};
     for (int i = 0; i < 8; ++i) {
         const float y = 219 + i * 29;
         const float width = fmaxf(32, MeasureTextEx(fonts_[Mono], keys[i], 16, 1).x + 16);
@@ -484,31 +530,173 @@ void Cinematics::DrawIntelligence() const {
     Text("1 LOCAL HOUR  =  70 EARTH YEARS", 100, 438, 18, 1, Title, a, 0, Mono);
     Text("About 7.1 Earth days pass for every second\nyou spend inside.", 100, 470, 20, 0, Muted, a);
     Text("A full four-minute mission costs about\n4 years and 243 days.", 100, 530, 20, 0, Muted, a);
-    Text("Four minutes is the target.\nThis build uses a 6:00 countdown.", 100, 590, 20, 0, Muted, a);
+    Text("Extraction window: 04:00.\nBoth clocks freeze during pause.", 100, 590, 20, 0, Muted, a);
 
     Text("Override the security lockdown at the Control terminal", 668, 506, 20, 0, Muted, a);
     Text("Transfer Experiment 42 into your suit", 668, 540, 20, 0, Muted, a);
     Text("Reach the extraction airlock before time runs out", 668, 574, 20, 0, Muted, a);
-    Text("15-second authorization penalty planned", 668, 608, 20, 0, Color{250,199,117,255}, a);
     float backX = 120;
     Color backColor = Muted;
     if (backHovered_) {
         backX += 6;
         backColor = Title;
     }
-    Text("<  RETURN TO COMMAND", backX, 680, 16, 2, backColor, a, 0, Mono);
+    const char* back = briefingReturn_ == Screen::Paused ? "<  RETURN TO PAUSE" : "<  RETURN TO COMMAND";
+    Text(back, backX, 680, 16, 2, backColor, a, 0, Mono);
     Text("ESC", backX + 245, 680, 16, 1, Muted, a, 0, Mono);
+}
+
+void Cinematics::DrawDocking() const {
+    const float t = DockingCue(time_);
+    if (t >= 10.6f) {
+        const float alpha = Win(t, 10.6f, 11) * (1 - Win(t, 19.2f, 19.8f));
+        CommPanel(t, backdropTime_, {190, 150, 900, 390}, ThemeEmergency(), alpha,
+                  "EMERGENCY CHANNEL  -  SOURCE UNKNOWN",
+                  TextFormat("SIGNAL %.0f%%  -  DEVICE DAMAGED", 12 + sinf(backdropTime_ * 4) * 2),
+                  "SURVIVING RESEARCHER  -  NEXUS-7 INTERNAL", EmergencyLines,
+                  Speaking(EmergencyLines, t), 0, fonts_[Mono], fonts_[Dialogue]);
+        return;
+    }
+
+    constexpr Vector2 station{1085, 520};
+    const float zoomProgress = Ease(Win(t, 0.3f, 3.8f));
+    const float zoom = 1 + 2.4f * zoomProgress;
+    rlPushMatrix();
+    rlTranslatef(Lerp(station.x, W / 2, zoomProgress), Lerp(station.y, H / 2, zoomProgress), 0);
+    rlScalef(zoom, zoom, 1);
+    rlTranslatef(-station.x, -station.y, 0);
+    const Lens lens{880, 330, 88};
+    stars_.Draw(backdropTime_, 1, starOffset_, &lens);
+    DrawPlanet(kharon_, 1192, 104, 40, 0.5f);
+    hole_.Draw(backdropTime_, lens.x, lens.y, lens.r);
+    Station(backdropTime_, station.x, station.y, 30, 1, t >= 6.2f ? Danger : Success, t >= 7.6f);
+    const Vector2 port = StationPort(station.x, station.y, 30);
+    const Vector2 turn{1180, 610}, dock{port.x + 6.6f, port.y};
+    const float progress = Ease(Win(t, 0.6f, 3.4f));
+    const Vector2 position = Bezier(Park, turn, dock, progress);
+    const Vector2 ahead = Bezier(Park, turn, dock, fminf(progress + 0.02f, 1));
+    Vector2 previous = Park;
+    for (int i = 0; i <= 24; ++i) {
+        const float sample = t - (24 - i) * 0.04f;
+        const Vector2 point = Bezier(Park, turn, dock, Ease(Win(sample, 0.6f, 3.4f)));
+        if (i > 0 && (point.x != previous.x || point.y != previous.y)) {
+            DrawLineEx(previous, point, 0.8f, Rgba(133, 183, 235, 0.65f * i / 24 * (1 - Win(t, 3.2f, 3.8f))));
+        }
+        previous = point;
+    }
+    float heading = PI;
+    if (progress < 0.97f) heading = atan2f(ahead.y - position.y, ahead.x - position.x);
+    Shuttle(backdropTime_, position.x, position.y, heading, 0.55f, 1, progress < 0.97f ? 0.6f : 0);
+    rlPopMatrix();
+
+    const float menuFade = 1 - Win(t, 0, 0.6f);
+    if (menuFade > 0) {
+        Text("HUNTER'S", 117, 235, 68, 2, Title, menuFade, 0, Heading);
+        Text("ASSASSIN", 117, 303, 68, 2, Title, menuFade, 0, Heading);
+        Text("PROTOCOL ZERO", 120, 341, 24, 7, Accent, menuFade, 0, Heading);
+    }
+    const float readout = (1 - Win(t, 7.6f, 8)) * Win(t, 3.4f, 3.8f);
+    if (readout > 0) {
+        DrawRectangle(100, 452, 485, 202, Fade01(Space, readout * 0.85f));
+        Text("NEXUS-7 / DOCKING CONTROL", 120, 480, 16, 2, Muted, readout, 0, Mono);
+        const char* lines[]{"ESTABLISHING CONNECTION...", "DOCKING CONFIRMED",
+                            "VERIFYING OPERATIVE IDENTITY...", "IDENTITY MISMATCH",
+                            "UNAUTHORIZED OPERATIVE DETECTED"};
+        const float starts[]{3.6f, 4.4f, 5.2f, 6.2f, 6.9f};
+        const Color colors[]{Success, Title, Success, Accent, Danger};
+        for (int i = 0; i < 5; ++i) {
+            const std::string line = Typed(lines[i], t, starts[i], 40);
+            Text(line.c_str(), 120, 516 + 30 * i, 17, 1, colors[i], readout, 0, Mono);
+        }
+    }
+    if (t > 7.6f) {
+        DrawRectangle(0, 0, static_cast<int>(W), static_cast<int>(H), Fade01(BLACK, 0.6f * Win(t, 7.6f, 7.9f)));
+        const float pulse = 0.30f * expf(-fmaxf(0, t - 7.7f) * 3) + 0.05f * (1 + sinf(t * PI));
+        DrawRectangle(0, 0, static_cast<int>(W), static_cast<int>(H), Fade01(Danger, pulse));
+        const Color softRed{240, 149, 149, 255};
+        const std::string aegis = Typed("AEGIS SECURITY SYSTEM", t, 7.8f, 40);
+        const std::string terminated = Typed("COMMUNICATION TERMINATED", t, 8.8f, 40);
+        Text(aegis.c_str(), W / 2, 300, 18, 4, softRed, 1, 0.5f, Mono);
+        const float alpha = Win(t, 8, 8.1f);
+        const float glitch = 1 - Win(t, 8, 8.5f);
+        if (alpha * glitch > 0) {
+            const float offset = 12 * (Hash(floorf(backdropTime_ * 24)) - 0.5f);
+            Text("PROTOCOL ZERO ACTIVATED", W / 2 + offset, 364, 43, 3, Danger, alpha * glitch, 0.5f, Heading);
+        }
+        Text("PROTOCOL ZERO ACTIVATED", W / 2, 362, 43, 3, RAYWHITE, alpha, 0.5f, Heading);
+        Text(terminated.c_str(), W / 2, 412, 18, 4, softRed, 1, 0.5f, Mono);
+    }
+}
+
+float Cinematics::DockingReveal() const {
+    const float t = DockingCue(time_);
+    if (screen_ != Screen::Docking || t < 19.9f) return -1;
+    return Win(t, 21.7f, 23);
+}
+
+void Cinematics::DrawClocks(int seconds, double elapsed, Color clockColor, float alpha) const {
+    constexpr Color panel{13, 19, 25, 235};
+    DrawRectangle(450, 14, 380, 66, Fade01(panel, alpha));
+    DrawRectangleLines(450, 14, 380, 66, Fade01(Muted, alpha * 0.35f));
+    DrawRectangle(640, 24, 1, 46, Fade01(Muted, alpha * 0.35f));
+    Text("PURGE COUNTDOWN", 545, 36, 14, 1, Muted, alpha, 0.5f, Mono);
+    Text("EARTH TIME", 735, 36, 14, 1, Muted, alpha, 0.5f, Mono);
+    Text(TextFormat("%02d:%02d", seconds / 60, seconds % 60), 545, 70, 34, 1, clockColor, alpha, 0.5f, Mono);
+    Text(EarthTime(elapsed).c_str(), 735, 69, 28, 1, Cool, alpha, 0.5f, Mono);
+}
+
+void Cinematics::DrawDockingHandoff(int seconds, double elapsed) const {
+    const float t = DockingCue(time_);
+    const float movement = Ease(Win(t, 21.6f, 22.9f));
+    const float alpha = Win(t, 19.9f, 20.5f) * (1 - Win(t, 22.55f, 22.9f));
+    DrawClocks(seconds, elapsed, RAYWHITE, Win(t, 22.55f, 22.9f));
+    Text("PURGE COUNTDOWN", Lerp(640, 545, movement), Lerp(270, 36, movement),
+         Lerp(18, 14, movement), 2, Accent, alpha, 0.5f, Mono);
+    Text(TextFormat("%02d:%02d", seconds / 60, seconds % 60), Lerp(640, 545, movement),
+         Lerp(372, 70, movement), Lerp(104, 34, movement), 1, RAYWHITE, alpha, 0.5f, Mono);
+    Text("EARTH TIME", Lerp(640, 735, movement), Lerp(440, 36, movement),
+         Lerp(16, 14, movement), 2, Muted, alpha, 0.5f, Mono);
+    Text(EarthTime(elapsed).c_str(), Lerp(640, 735, movement), Lerp(476, 69, movement),
+         28, 1, Cool, alpha, 0.5f, Mono);
+    Text("CONTROL GRANTED  -  BOTH CLOCKS START NOW", 640, 140, 16, 2, Success,
+         Win(t, 23.4f, 23.6f), 0.5f, Mono);
+}
+
+void Cinematics::DrawPause(int seconds, double elapsed, Color clockColor) const {
+    const float a = Win(time_, 0, 0.35f);
+    DrawRectangle(0, 0, static_cast<int>(W), static_cast<int>(H), Fade01(Space, 0.78f));
+    Text("MISSION SUSPENDED", 640, 236, 42, 4, Title, a, 0.5f, Heading);
+    Text("ALL CLOCKS FROZEN", 640, 272, 16, 3, Muted, a, 0.5f, Mono);
+    for (int i = 0; i < 4; ++i) {
+        const float y = 341 + i * 45;
+        const bool selected = i == pauseSelection_;
+        Text(PauseItems[i], 640, y, 25, 1, selected ? Title : Muted, a, 0.5f);
+        if (selected && fmodf(time_, 1.05f) < 0.8f) Text(">", 474, y, 25, 1, Accent, a);
+    }
+    DrawRectangle(420, 526, 440, 1, Fade01(Muted, a * 0.5f));
+    Text("PURGE COUNTDOWN", 530, 566, 14, 2, Muted, a, 0.5f, Mono);
+    Text("EARTH TIME", 750, 566, 14, 2, Muted, a, 0.5f, Mono);
+    Text(TextFormat("%02d:%02d", seconds / 60, seconds % 60), 530, 603, 32, 1, clockColor, a, 0.5f, Mono);
+    Text(EarthTime(elapsed).c_str(), 750, 603, 28, 1, Cool, a, 0.5f, Mono);
+    Text("1 local hour = 70 Earth years", 640, 643, 18, 1, Muted, a, 0.5f, Dialogue);
 }
 
 void Cinematics::Render() const {
     // Render offscreen only when interference needs to sample the completed frame.
     float interference = 0;
     if (screen_ == Screen::Opening) interference = InterferenceAmount(OpeningCue(time_));
+    const bool docking = screen_ == Screen::Docking;
+    const float cue = DockingCue(time_);
+    if (docking) {
+        if (cue < 10.6f) interference = 0.5f * Win(cue, 9.3f, 9.6f) * (1 - Win(cue, 10.2f, 10.6f));
+        else interference = (0.12f + 0.5f * Win(cue, 18.9f, 19.4f)) * (1 - Win(cue, 19.5f, 19.9f));
+    }
     if (interference > 0.01f) {
         BeginTextureMode(frame_);
-        ClearBackground(Space);
+        ClearBackground(docking && cue >= 10.6f ? BLACK : Space);
         Begin2D();
-        DrawOpening();
+        if (docking) DrawDocking();
+        else DrawOpening();
         End2D();
         EndTextureMode();
 
@@ -516,6 +704,7 @@ void Cinematics::Render() const {
         ClearBackground(Space);
         DrawTextureRec(frame_.texture, {0, 0, W, -H}, {0, 0}, WHITE);
         Interference(frame_, interference, time_);
+        if (docking && cue < 10.6f) DrawRectangle(0, 0, 1280, 720, Fade01(BLACK, Win(cue, 9.6f, 10.4f)));
         EndDrawing();
         return;
     }
@@ -527,6 +716,10 @@ void Cinematics::Render() const {
     if (screen_ == Screen::Opening) DrawOpening();
     else if (screen_ == Screen::Menu) DrawMenu();
     else if (screen_ == Screen::Intelligence) DrawIntelligence();
+    else if (docking) {
+        DrawDocking();
+        if (cue >= 10.4f && cue < 10.6f) DrawRectangle(0, 0, 1280, 720, BLACK);
+    }
     End2D();
     EndDrawing();
 }

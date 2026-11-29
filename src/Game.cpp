@@ -16,18 +16,39 @@ void Game::Run() {
     try {
         const auto fonts = std::filesystem::u8path(GetApplicationDirectory()) / "assets" / "fonts";
         cinematics.Initialize(fonts.u8string().c_str());
+        cinematics_ = &cinematics;
         bool waitingForRelease = false;
         while (!exitRequested_ && !cinematics.ExitRequested() && !WindowShouldClose()) {
             const float deltaTime = GetFrameTime();
-            if (cinematics.ActiveScreen() != Screen::Playing) {
-                cinematics.Update(deltaTime);
+            const Screen previous = cinematics.ActiveScreen();
+            // Preserve short transition taps even if press and release land in one input poll.
+            bool escape = IsKeyPressed(KEY_ESCAPE);
+            bool space = IsKeyPressed(KEY_SPACE);
+            int pressed = GetKeyPressed();
+            while (pressed != 0) {
+                if (pressed == KEY_ESCAPE) escape = true;
+                if (pressed == KEY_SPACE) space = true;
+                pressed = GetKeyPressed();
+            }
+            if (previous != Screen::Playing) {
+                cinematics.Update(deltaTime, escape, space);
                 if (cinematics.ExitRequested()) break;
-                if (cinematics.ActiveScreen() != Screen::Playing) {
-                    cinematics.Render();
-                    continue;
+                if (cinematics.TakeRestart() ||
+                    (previous != Screen::Docking && cinematics.ActiveScreen() == Screen::Docking)) {
+                    ResetRound();
                 }
-                ResetRound();
-                waitingForRelease = true;
+                if (cinematics.ActiveScreen() == Screen::Paused || cinematics.DockingReveal() >= 0) {
+                    Render();
+                } else if (cinematics.ActiveScreen() == Screen::Playing) {
+                    waitingForRelease = true;
+                    Render();
+                } else {
+                    cinematics.Render();
+                }
+                continue;
+            }
+            if (!waitingForRelease && missionState_ == Active && activeTerminal_ == NoTerminal && escape) {
+                cinematics.Pause();
                 Render();
                 continue;
             }
@@ -41,15 +62,17 @@ void Game::Run() {
                     if (IsKeyDown(key)) waitingForRelease = true;
                 }
             } else {
-                Update(deltaTime);
+                Update(deltaTime, escape);
             }
             Render();
         }
     } catch (...) {
+        cinematics_ = nullptr;
         cinematics.Shutdown();
         Shutdown();
         throw;
     }
+    cinematics_ = nullptr;
     cinematics.Shutdown();
     Shutdown();
 }
@@ -62,7 +85,6 @@ void Game::Initialize() {
     ValidateDecoratedFacility();
     camera_.offset = {ScreenWidth / 2.0f, ScreenHeight / 2.0f};
     camera_.zoom = CameraZoom;
-    ResetRound();
 
     InitWindow(ScreenWidth, ScreenHeight, "Hunter's Assassin");
     if (!IsWindowReady()) {
@@ -563,6 +585,7 @@ void Game::ResetRound() {
     missionState_ = Active;
     defeatReason_ = Eliminated;
     timeRemaining_ = MissionDuration;
+    elapsedGameplay_ = 0;
     pendingExit_ = -1;
     map_.ResetDoors();
     cards_[0] = cards_[1] = false;
@@ -608,9 +631,9 @@ void Game::EndMission(MissionState result) {
     CloseTerminal();
 }
 
-void Game::Update(float deltaTime) {
+void Game::Update(float deltaTime, bool escapePressed) {
     const bool terminalWasOpen = activeTerminal_ != NoTerminal;
-    const bool escape = IsKeyPressed(KEY_ESCAPE);
+    const bool escape = escapePressed || IsKeyPressed(KEY_ESCAPE);
     if (escape && !terminalWasOpen) {
         exitRequested_ = true;
         return;
@@ -633,6 +656,7 @@ void Game::Update(float deltaTime) {
         minimapVisible_ = !minimapVisible_;
     }
     pendingExit_ = -1;
+    elapsedGameplay_ += std::min(static_cast<double>(deltaTime), timeRemaining_);
     timeRemaining_ -= deltaTime;
     if (timeRemaining_ <= 0.0) {
         timeRemaining_ = 0.0;
@@ -720,7 +744,7 @@ void Game::Update(float deltaTime) {
     camera_.target.y += (target.y - camera_.target.y) * blend;
     camera_.target = ClampCameraTarget(camera_.target);
 
-    const double elapsed = MissionDuration - timeRemaining_;
+    const double elapsed = elapsedGameplay_;
     ProcessEvents(elapsed);
     if (newlyDetected) {
         StartAlarm(elapsed);
@@ -978,6 +1002,22 @@ Vector2 Game::ClampCameraTarget(Vector2 target) const {
 
 void Game::Render() const {
     BeginDrawing();
+    if (cinematics_ != nullptr && cinematics_->DockingReveal() >= 0) {
+        const float reveal = cinematics_->DockingReveal();
+        if (reveal > 0) DrawFrame(false);
+        else ClearBackground(BLACK);
+        DrawRectangle(0, 0, ScreenWidth, ScreenHeight, Fade(BLACK, 1 - reveal));
+        cinematics_->DrawDockingHandoff(SecondsRemaining(), elapsedGameplay_);
+    } else {
+        DrawFrame();
+        if (cinematics_ != nullptr && cinematics_->ActiveScreen() == Screen::Paused) {
+            cinematics_->DrawPause(SecondsRemaining(), elapsedGameplay_, TimerColor());
+        }
+    }
+    EndDrawing();
+}
+
+void Game::DrawFrame(bool showClock) const {
     ClearBackground(Color{16, 21, 27, 255});
 
     BeginMode2D(camera_);
@@ -1019,7 +1059,7 @@ void Game::Render() const {
     }
     EndMode2D();
 
-    DrawTimer();
+    if (showClock) DrawTimer();
     if (missionState_ == Active) {
         DrawAlarm();
         if (activeTerminal_ == NoTerminal) {
@@ -1031,26 +1071,36 @@ void Game::Render() const {
         DrawMinimap();
     }
     constexpr Color panel{13, 19, 25, 235};
-    constexpr int hudY = ScreenHeight - 160;
-    DrawRectangle(16, hudY, 278, 144, panel);
-    DrawText(TextFormat("HEALTH  %d / %d", player_.Health(), Player::MaxHealth),
-             28, hudY + 11, 18, RAYWHITE);
+    constexpr int hudY = ScreenHeight - 168;
+    DrawRectangle(16, hudY, 290, 152, panel);
+    DrawHudText(TextFormat("WRAITH   %d/%d HP", player_.Health(), Player::MaxHealth),
+                32, hudY + 11, 15, RAYWHITE, true);
     for (int point = 0; point < Player::MaxHealth; ++point) {
         Color color{57, 64, 74, 255};
         if (point < player_.Health()) {
-            color = Color{67, 223, 189, 255};
+            color = player_.Health() == 1 ? Color{252, 115, 120, 255} : Color{67, 223, 189, 255};
         }
-        DrawRectangle(174 + point * 22, hudY + 13, 15, 14, color);
+        DrawRectangle(172 + point * 39, hudY + 15, 32, 9, color);
     }
-    DrawText("Objective: Find an escape", 28, hudY + 42, 18, RAYWHITE);
-    const int cardCount = static_cast<int>(cards_[0]) + static_cast<int>(cards_[1]);
-    DrawText(TextFormat("ACCESS CARDS: %d/2", cardCount), 28, hudY + 68, 18, RAYWHITE);
+    DrawHudText("Objective: Find an escape", 32, hudY + 37, 17, RAYWHITE);
+    DrawHudText("ACCESS CARDS", 32, hudY + 65, 15, RAYWHITE, true);
+    for (int i = 0; i < 2; ++i) {
+        const int x = 172 + i * 37;
+        if (cards_[i]) DrawRectangle(x, hudY + 61, 29, 23, Color{232, 145, 58, 255});
+        else DrawRectangleLines(x, hudY + 61, 29, 23, Color{94, 112, 130, 255});
+        DrawHudText(i == 0 ? "A" : "B", x + 10, hudY + 64, 15, cards_[i] ? BLACK : LIGHTGRAY, true);
+    }
     const int clueCount = static_cast<int>(clues_[0]) + static_cast<int>(clues_[1]);
-    DrawText(TextFormat("CLUES: %d/2", clueCount), 28, hudY + 90, 18, RAYWHITE);
+    DrawHudText("CLUES", 32, hudY + 94, 15, RAYWHITE, true);
+    for (int i = 0; i < 2; ++i) {
+        DrawPoly({180.0f + i * 26, static_cast<float>(hudY + 101)}, 4, 7, 0,
+                 clues_[i] ? Color{159, 225, 203, 255} : Color{57, 64, 74, 255});
+    }
+    DrawHudText(TextFormat("%d/2", clueCount), 224, hudY + 94, 15, RAYWHITE, true);
     if (lockdownDisabled_) {
-        DrawText("LOCKDOWN DISABLED", 28, hudY + 112, 18, Color{92, 222, 150, 255});
+        DrawHudText("LOCKDOWN DISABLED", 32, hudY + 123, 16, Color{92, 222, 150, 255}, true);
     } else {
-        DrawText("LOCKDOWN ACTIVE", 28, hudY + 112, 18, Color{232, 201, 115, 255});
+        DrawHudText("LOCKDOWN ACTIVE", 32, hudY + 123, 16, Color{232, 201, 115, 255}, true);
     }
     if (missionState_ == Active) {
         if (activeTerminal_ == NoTerminal && nearbyTerminal_ != NoTerminal) {
@@ -1105,7 +1155,6 @@ void Game::Render() const {
         (animation.pose != CharacterPose::Death || animation.completed)) {
         DrawMissionResult();
     }
-    EndDrawing();
 }
 
 void Game::DrawMinimap() const {
@@ -1233,6 +1282,15 @@ void Game::DrawAbilityPickup(AbilityType type, Vector2 center, float size) const
     }
 }
 
+void Game::DrawHudText(const char* text, int x, int y, int size, Color color, bool mono) const {
+    if (cinematics_ == nullptr) {
+        DrawText(text, x, y, size, color);
+        return;
+    }
+    const Font font = cinematics_->GetFont(mono ? Cinematics::Mono : Cinematics::Body);
+    DrawTextEx(font, text, {static_cast<float>(x), static_cast<float>(y)}, static_cast<float>(size), 1, color);
+}
+
 void Game::DrawAbilityHud() const {
     const char* names[]{"Q  Invisibility", "L-SHIFT  Speed Boost"};
     const Color accents[]{Color{83, 249, 176, 255}, Color{255, 237, 100, 255}};
@@ -1241,57 +1299,64 @@ void Game::DrawAbilityHud() const {
         const int x = ScreenWidth - 428 + 210 * index;
         const PlayerAbility& ability = player_.Ability(static_cast<AbilityType>(index));
         DrawRectangle(x, y, 202, 64, Color{13, 19, 25, 235});
-        DrawText(names[index], x + 10, y + 8, 17, accents[index]);
+        DrawHudText(names[index], x + 10, y + 8, 17, accents[index]);
         if (ability.Active()) {
-            DrawText(TextFormat("%d/%d charges  |  %.1fs", ability.charges,
-                                Player::MaxAbilityCharges, ability.remaining), x + 10, y + 30, 15, RAYWHITE);
+            DrawHudText(TextFormat("%d/%d charges  |  %.1fs", ability.charges,
+                                   Player::MaxAbilityCharges, ability.remaining), x + 10, y + 30, 15, RAYWHITE, true);
             DrawRectangle(x + 10, y + 51, 182, 4, Color{58, 70, 82, 255});
             DrawRectangle(x + 10, y + 51, static_cast<int>(182 * ability.remaining / ability.duration),
                           4, accents[index]);
         } else {
             const char* status = ability.charges > 0 ? "Ready" : "Depleted";
-            DrawText(TextFormat("%d/%d charges  |  %s", ability.charges, Player::MaxAbilityCharges, status),
-                     x + 10, y + 30, 15, RAYWHITE);
+            DrawHudText(TextFormat("%d/%d charges  |  %s", ability.charges, Player::MaxAbilityCharges, status),
+                        x + 10, y + 30, 15, RAYWHITE, true);
         }
     }
 }
 
-void Game::DrawTimer() const {
-    Color color = RAYWHITE;
+Color Game::TimerColor() const {
     if (timeRemaining_ <= 30.0) {
-        color = Color{252, 115, 120, 255};
-    } else if (timeRemaining_ <= 60.0) {
-        color = Color{245, 211, 119, 255};
+        return Color{252, 115, 120, 255};
     }
+    if (timeRemaining_ <= 60.0) return Color{245, 211, 119, 255};
+    return RAYWHITE;
+}
+
+void Game::DrawTimer() const {
     const int seconds = SecondsRemaining();
+    if (cinematics_ != nullptr) {
+        cinematics_->DrawClocks(seconds, elapsedGameplay_, TimerColor());
+        return;
+    }
     const char* time = TextFormat("%02d:%02d", seconds / 60, seconds % 60);
     DrawRectangle(ScreenWidth / 2 - 64, 16, 128, 42, Color{13, 19, 25, 235});
-    DrawText(time, (ScreenWidth - MeasureText(time, 26)) / 2, 24, 26, color);
+    DrawText(time, (ScreenWidth - MeasureText(time, 26)) / 2, 24, 26, TimerColor());
 }
 
 void Game::DrawAlarm() const {
-    const double elapsed = MissionDuration - timeRemaining_;
+    const double elapsed = elapsedGameplay_;
     const bool showNotice = elapsed < alarmNoticeUntil_;
     if (!alarmActive_ && !showNotice) {
         return;
     }
     constexpr int x = ScreenWidth / 2 - 145;
-    DrawRectangle(x, 65, 290, 77, Color{13, 19, 25, 235});
+    DrawRectangle(x, 92, 290, 77, Color{13, 19, 25, 235});
+    if (alarmActive_) DrawRectangleLines(x, 92, 290, 77, Color{137, 58, 62, 255});
     if (alarmActive_) {
-        DrawText("SECURITY ALERT", x + 14, 74, 18, Color{252, 115, 120, 255});
+        DrawHudText("SECURITY ALERT", x + 14, 101, 18, Color{252, 115, 120, 255}, true);
         if (reinforcementTime_ >= 0.0) {
             const int seconds = static_cast<int>(std::ceil(reinforcementTime_ - elapsed));
-            DrawText(TextFormat("Reinforcement in %ds", seconds), x + 14, 96, 16, RAYWHITE);
+            DrawHudText(TextFormat("Reinforcement in %ds", seconds), x + 14, 123, 16, RAYWHITE);
         }
     }
     if (showNotice) {
-        DrawText(alarmNotice_, x + 14, 119, 16, Color{245, 211, 119, 255});
+        DrawHudText(alarmNotice_, x + 14, 146, 16, Color{245, 211, 119, 255});
     }
 }
 
 void Game::DrawMissionResult() const {
     const int seconds = SecondsRemaining();
-    const int elapsed = MissionDuration - seconds;
+    const int elapsed = static_cast<int>(elapsedGameplay_);
     int eliminated = 0;
     for (const Guard& guard : guards_) {
         if (!guard.IsAlive()) {

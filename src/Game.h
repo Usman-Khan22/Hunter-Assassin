@@ -7,6 +7,8 @@
 #include "Player.h"
 #include "TileMap.h"
 
+class Cinematics;
+
 class Game {
 public:
     void Run();
@@ -54,6 +56,7 @@ private:
     void EndMission(MissionState result);
     int SecondsRemaining() const;
     void DrawTimer() const;
+    Color TimerColor() const;
     void DrawMinimap() const;
     void StartAlarm(double elapsed);
     void ProcessEvents(double elapsed);
@@ -62,7 +65,7 @@ private:
     void DrawAlarm() const;
     void DrawMissionResult() const;
     void ResetRound();
-    void Update(float deltaTime);
+    void Update(float deltaTime, bool escapePressed = false);
     void AttackWithKnife();
     void DamagePlayer(int damage);
     bool SpawnProjectile(Vector2 origin, Vector2 direction);
@@ -72,8 +75,10 @@ private:
     void CollectAbilityPickups();
     void DrawAbilityPickup(AbilityType type, Vector2 center, float size) const;
     void DrawAbilityHud() const;
+    void DrawHudText(const char* text, int x, int y, int size, Color color, bool mono = false) const;
     void ClearLaserCombat();
     void Render() const;
+    void DrawFrame(bool showClock = true) const;
     void Shutdown();
     Vector2 ClampCameraTarget(Vector2 target) const;
 
@@ -107,7 +112,7 @@ private:
     static constexpr float ProjectileSpeed = 480.0f;
     static constexpr float ProjectileLifetime = 1.0f;
     static constexpr int ProjectileDamage = 1;
-    static constexpr int MissionDuration = 360;
+    static constexpr int MissionDuration = 240;
     static constexpr int MinimapTilePixels = 5;
     static constexpr int MinimapMargin = 16;
     static constexpr int MinimapPadding = 6;
@@ -149,6 +154,8 @@ private:
     MissionState missionState_ = Active;
     DefeatReason defeatReason_ = Eliminated;
     double timeRemaining_ = MissionDuration;
+    double elapsedGameplay_ = 0;
+    const Cinematics* cinematics_ = nullptr;
     int pendingExit_ = -1;
     EventHeap events_;
     bool alarmActive_ = false;
