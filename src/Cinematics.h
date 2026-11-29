@@ -14,7 +14,9 @@ struct MissionStats {
     int guardCount;
     int reinforcements;
     int cards;
-    int clues;
+    int fragments;
+    int incorrectSubmissions;
+    double purgeDeducted;
 };
 
 class Cinematics {

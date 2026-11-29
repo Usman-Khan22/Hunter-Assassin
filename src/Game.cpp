@@ -31,7 +31,8 @@ void Game::Run() {
                 if (pressed == KEY_ESCAPE) escape = true;
                 if (pressed == KEY_SPACE) space = true;
                 if (pressed == KEY_UP || pressed == KEY_DOWN || pressed == KEY_W || pressed == KEY_S ||
-                    pressed == KEY_ENTER || pressed == KEY_KP_ENTER || pressed == KEY_R) menuKey = pressed;
+                    pressed == KEY_ENTER || pressed == KEY_KP_ENTER || pressed == KEY_R ||
+                    pressed == KEY_BACKSPACE || pressed == KEY_SPACE) menuKey = pressed;
                 pressed = GetKeyPressed();
             }
             if (previous != Screen::Playing) {
@@ -72,7 +73,7 @@ void Game::Run() {
                     if (IsKeyDown(key)) waitingForRelease = true;
                 }
             } else {
-                Update(deltaTime, escape);
+                Update(deltaTime, escape, menuKey);
             }
             if (missionState_ != Active) {
                 Ending outcome = Ending::Extraction;
@@ -85,7 +86,8 @@ void Game::Run() {
                 }
                 cinematics.BeginEnding({outcome, elapsedGameplay_, SecondsRemaining(), player_.Health(),
                                         eliminated, static_cast<int>(guards_.size()), reinforcementCount_,
-                                        cards_[0] + cards_[1], clues_[0] + clues_[1]},
+                                        cards_[0] + cards_[1], ciphers_[0].solved + ciphers_[1].solved,
+                                        incorrectSubmissions_, purgeDeducted_},
                                        GetWorldToScreen2D(player_.Position(), camera_));
                 collapseTime = 0;
                 if (cinematics.NeedsFinalFrame()) CaptureEndingFrame(cinematics);
@@ -518,17 +520,10 @@ void Game::UpdateAccess(float deltaTime) {
         return;
     }
     if (nearbyTerminal_ != NoTerminal) {
-        if (nearbyTerminal_ == Control && (!cards_[0] || !cards_[1])) {
-            accessMessage_ = "Access denied: both cards required";
-            accessMessageTime_ = 2.0f;
-            return;
-        }
         activeTerminal_ = nearbyTerminal_;
-        if (activeTerminal_ == Servers) {
-            clues_[0] = true;
-        } else if (activeTerminal_ == Security) {
-            clues_[1] = true;
-        }
+        const int node = activeTerminal_ - Servers;
+        terminalAge_ = terminalVisited_[node] ? 1.15f : 0;
+        terminalVisited_[node] = true;
         // Discard characters typed on the same frame as the interaction key.
         while (GetCharPressed() != 0) {}
         return;
@@ -544,55 +539,16 @@ void Game::UpdateAccess(float deltaTime) {
     } else if (door.needsB && !cards_[1]) {
         accessMessage_ = "Access denied: card B required";
     } else if (door.lockdown) {
-        if (lockdownDisabled_) {
+        if (extractionAuthorized_) {
             pendingExit_ = nearbyDoor_;
             return;
         }
-        accessMessage_ = "Final exit: lockdown active";
+        accessMessage_ = "Final exit: extraction authorization required";
     } else if (map_.OpenDoor(nearbyDoor_, cards_[0], cards_[1])) {
         accessMessage_ = "Access granted";
         nearbyDoor_ = -1;
     }
     accessMessageTime_ = 2.0f;
-}
-
-void Game::CloseTerminal() {
-    activeTerminal_ = NoTerminal;
-    nearbyTerminal_ = NoTerminal;
-    passwordLength_ = 0;
-    password_[0] = '\0';
-    passwordDenied_ = false;
-}
-
-// Keep the code as text so the leading zero is preserved.
-void Game::UpdateTerminal() {
-    if (activeTerminal_ != Control || lockdownDisabled_) {
-        return;
-    }
-    if (IsKeyPressed(KEY_BACKSPACE) && passwordLength_ > 0) {
-        password_[--passwordLength_] = '\0';
-    }
-    int character = GetCharPressed();
-    while (character != 0) {
-        if (character >= '0' && character <= '9' && passwordLength_ < 4) {
-            password_[passwordLength_++] = static_cast<char>(character);
-            password_[passwordLength_] = '\0';
-            passwordDenied_ = false;
-        }
-        character = GetCharPressed();
-    }
-    if (!IsKeyPressed(KEY_ENTER) && !IsKeyPressed(KEY_KP_ENTER)) {
-        return;
-    }
-    if (std::strcmp(password_, "0742") == 0) {
-        lockdownDisabled_ = true;
-        accessMessage_ = "Override complete. Reach the exit.";
-        accessMessageTime_ = 3.0f;
-    } else {
-        passwordDenied_ = true;
-    }
-    passwordLength_ = 0;
-    password_[0] = '\0';
 }
 
 // Recreate round state while keeping the loaded map and open window.
@@ -620,8 +576,14 @@ void Game::ResetRound() {
     nearbyDoor_ = -1;
     nearbyTerminal_ = NoTerminal;
     CloseTerminal();
-    clues_[0] = clues_[1] = false;
-    lockdownDisabled_ = false;
+    ciphers_[0] = {GetRandomValue(0, 99), false};
+    ciphers_[1] = {GetRandomValue(0, 98), false};
+    if (ciphers_[1].fragment >= ciphers_[0].fragment) ++ciphers_[1].fragment;
+    for (bool& visited : terminalVisited_) visited = false;
+    terminalInputHeld_ = false;
+    incorrectSubmissions_ = 0;
+    purgeDeducted_ = 0;
+    extractionAuthorized_ = false;
     accessMessage_ = "";
     accessMessageTime_ = 0.0f;
     // Three waypoints after each spawn, in the guard order from objects.txt.
@@ -647,20 +609,29 @@ void Game::ResetRound() {
 }
 
 void Game::EndMission(MissionState result) {
-    if (missionState_ == Active) missionState_ = result;
+    if (missionState_ == Active) {
+        missionState_ = result;
+        CloseTerminal();
+    }
 }
 
-void Game::Update(float deltaTime, bool escapePressed) {
+void Game::Update(float deltaTime, bool escapePressed, int terminalKey) {
     if (missionState_ != Active) return;
     const bool terminalWasOpen = activeTerminal_ != NoTerminal;
     const bool escape = escapePressed || IsKeyPressed(KEY_ESCAPE);
     if (escape) {
         CloseTerminal();
     }
-    if (IsKeyPressed(KEY_F3)) {
+    if (terminalInputHeld_ && !terminalWasOpen) {
+        terminalInputHeld_ = false;
+        const int keys[]{KEY_W, KEY_A, KEY_S, KEY_D, KEY_Q, KEY_E, KEY_M, KEY_SPACE, KEY_LEFT_SHIFT};
+        for (int key : keys) if (IsKeyDown(key)) terminalInputHeld_ = true;
+    }
+    const bool gameplayInput = !terminalWasOpen && !terminalInputHeld_;
+    if (!terminalWasOpen && IsKeyPressed(KEY_F3)) {
         debugVisible_ = !debugVisible_;
     }
-    if (!terminalWasOpen && IsKeyPressed(KEY_M)) {
+    if (gameplayInput && IsKeyPressed(KEY_M)) {
         minimapVisible_ = !minimapVisible_;
     }
     pendingExit_ = -1;
@@ -681,7 +652,7 @@ void Game::Update(float deltaTime, bool escapePressed) {
         accessMessageTime_ -= deltaTime;
     }
     player_.TickAbilities(deltaTime);
-    if (!terminalWasOpen) {
+    if (gameplayInput) {
         if (IsKeyPressed(KEY_Q)) {
             player_.ActivateAbility(Cloak);
         }
@@ -689,18 +660,19 @@ void Game::Update(float deltaTime, bool escapePressed) {
             player_.ActivateAbility(Boost);
         }
     }
-    player_.Update(deltaTime, map_, !terminalWasOpen);
+    player_.Update(deltaTime, map_, gameplayInput);
     if (!terminalWasOpen) {
         CollectAbilityPickups();
-        UpdateAccess(deltaTime);
+        if (gameplayInput) UpdateAccess(deltaTime);
     } else if (!escape) {
-        UpdateTerminal();
+        UpdateTerminal(deltaTime, terminalKey);
+        if (missionState_ != Active) return;
     }
     if (knifeCooldown_ > 0.0f) {
         knifeCooldown_ -= deltaTime;
     }
     // Resolve the knife first so a guard killed this frame cannot retaliate.
-    if (!terminalWasOpen && activeTerminal_ == NoTerminal &&
+    if (gameplayInput && activeTerminal_ == NoTerminal &&
         IsKeyPressed(KEY_SPACE) && knifeCooldown_ <= 0.0f) {
         AttackWithKnife();
     }
@@ -740,7 +712,7 @@ void Game::Update(float deltaTime, bool escapePressed) {
     player_.UpdateExposure(deltaTime, detected);
 
     // Commit escape only after this frame's timer and guard attacks have resolved.
-    if (pendingExit_ >= 0 && map_.OpenDoor(pendingExit_, cards_[0], cards_[1], lockdownDisabled_)) {
+    if (pendingExit_ >= 0 && map_.OpenDoor(pendingExit_, cards_[0], cards_[1], extractionAuthorized_)) {
         EndMission(Victory);
         return;
     }
@@ -1100,17 +1072,18 @@ void Game::DrawFrame(bool showClock) const {
         else DrawRectangleLines(x, hudY + 61, 29, 23, Color{94, 112, 130, 255});
         DrawHudText(i == 0 ? "A" : "B", x + 10, hudY + 64, 15, cards_[i] ? BLACK : LIGHTGRAY, true);
     }
-    const int clueCount = static_cast<int>(clues_[0]) + static_cast<int>(clues_[1]);
-    DrawHudText("CLUES", 32, hudY + 94, 15, RAYWHITE, true);
+    const int fragmentCount = ciphers_[0].solved + ciphers_[1].solved;
+    DrawHudText("FRAGMENTS", 32, hudY + 94, 15, RAYWHITE, true);
     for (int i = 0; i < 2; ++i) {
         DrawPoly({180.0f + i * 26, static_cast<float>(hudY + 101)}, 4, 7, 0,
-                 clues_[i] ? Color{159, 225, 203, 255} : Color{57, 64, 74, 255});
+                 ciphers_[i].solved ? Color{159, 225, 203, 255} : Color{57, 64, 74, 255});
     }
-    DrawHudText(TextFormat("%d/2", clueCount), 224, hudY + 94, 15, RAYWHITE, true);
-    if (lockdownDisabled_) {
-        DrawHudText("LOCKDOWN DISABLED", 32, hudY + 123, 16, Color{92, 222, 150, 255}, true);
+    DrawHudText(TextFormat("%d/2", fragmentCount), 224, hudY + 94, 15, RAYWHITE, true);
+    if (extractionAuthorized_) {
+        DrawHudText("EXPERIMENT 42 RECOVERED", 32, hudY + 116, 14, Color{92, 222, 150, 255}, true);
+        DrawHudText("EXTRACTION AUTHORIZED", 32, hudY + 133, 14, Color{92, 222, 150, 255}, true);
     } else {
-        DrawHudText("LOCKDOWN ACTIVE", 32, hudY + 123, 16, Color{232, 201, 115, 255}, true);
+        DrawHudText("EXTRACTION LOCKED", 32, hudY + 123, 16, Color{232, 201, 115, 255}, true);
     }
     if (missionState_ == Active) {
         if (activeTerminal_ == NoTerminal && nearbyTerminal_ != NoTerminal) {
@@ -1190,7 +1163,7 @@ void Game::DrawMinimap() const {
                 const FacilityDoor& door = map_.Door(doorIndex);
                 if (door.lockdown) {
                     color = Color{50, 108, 77, 255};
-                    if (lockdownDisabled_ && cards_[0] && cards_[1]) {
+                    if (extractionAuthorized_ && cards_[0] && cards_[1]) {
                         color = Color{114, 255, 151, 255};
                     }
                 } else if (door.open) {
@@ -1366,47 +1339,6 @@ void Game::DrawAlarm() const {
     if (showNotice) {
         DrawHudText(alarmNotice_, x + 14, 146, 16, Color{245, 211, 119, 255});
     }
-}
-
-void Game::DrawTerminal() const {
-    constexpr int x = 260;
-    constexpr int y = 195;
-    constexpr Color teal{82, 225, 207, 255};
-    constexpr Color yellow{245, 211, 119, 255};
-    DrawRectangle(x, y, 760, 300, Color{20, 29, 43, 250});
-    DrawRectangle(x, y, 760, 3, teal);
-
-    if (activeTerminal_ == Servers) {
-        DrawText("RECOVERED SECURITY LOG", x + 32, y + 30, 28, teal);
-        DrawText("The first two digits of the override code correspond", x + 32, y + 92, 20, RAYWHITE);
-        DrawText("to the station identification number.", x + 32, y + 120, 20, RAYWHITE);
-        DrawText("NEXUS-7", x + 32, y + 178, 24, yellow);
-        DrawText("Station ID: 07", x + 32, y + 212, 20, yellow);
-    } else if (activeTerminal_ == Security) {
-        DrawText("CLASSIFIED EXPERIMENT RECORD", x + 32, y + 30, 28, teal);
-        DrawText("The final two digits of the override code correspond", x + 32, y + 92, 20, RAYWHITE);
-        DrawText("to the classified experiment number.", x + 32, y + 120, 20, RAYWHITE);
-        DrawText("EXPERIMENT 42", x + 32, y + 184, 24, yellow);
-    } else {
-        DrawText("CONTROL TERMINAL", x + 32, y + 30, 28, teal);
-        if (lockdownDisabled_) {
-            DrawText("PROTOCOL ZERO OVERRIDDEN", x + 32, y + 110, 30, Color{92, 222, 150, 255});
-            DrawText("Reach the exit.", x + 32, y + 165, 20, RAYWHITE);
-        } else {
-            DrawText("Enter the four-digit lockdown override.", x + 32, y + 90, 20, yellow);
-            char display[5] = "____";
-            for (int i = 0; i < passwordLength_; ++i) {
-                display[i] = password_[i];
-            }
-            DrawText(display, x + 32, y + 128, 36, RAYWHITE);
-            if (passwordDenied_) {
-                DrawText("ACCESS DENIED", x + 32, y + 180, 20, Color{252, 115, 120, 255});
-            }
-            DrawText("0-9  Enter digits    BACKSPACE  Delete    ENTER  Submit",
-                     x + 32, y + 222, 18, RAYWHITE);
-        }
-    }
-    DrawText("ESC  Close terminal", x + 32, y + 266, 18, teal);
 }
 
 void Game::Shutdown() {

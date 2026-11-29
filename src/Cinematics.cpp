@@ -641,7 +641,7 @@ void Cinematics::DrawIntelligence() const {
         Text(sections[i], p.x, p.y, 17, 2, Accent, a, 0, Mono);
         DrawRectangleV({p.x, p.y + 12}, {510, 1}, Fade01(Dim, a * 0.5f));
     }
-    const char* objectives[] = {"Escape the detention cells", "Recover the authorization fragments",
+    const char* objectives[] = {"Escape the detention cells", "Authenticate Servers and Security research",
                                 "Retrieve Experiment 42 at the\nControl terminal", "Reach the extraction airlock"};
     const int objectiveRows[]{222, 258, 294, 352};
     for (int i = 0; i < 4; ++i) {
@@ -664,9 +664,11 @@ void Cinematics::DrawIntelligence() const {
     Text("A full four-minute mission costs about\n4 years and 243 days.", 100, 530, 20, 0, Muted, a);
     Text("Extraction window: 04:00.\nBoth clocks freeze during pause.", 100, 590, 20, 0, Muted, a);
 
-    Text("Override the security lockdown at the Control terminal", 668, 506, 20, 0, Muted, a);
-    Text("Transfer Experiment 42 into your suit", 668, 540, 20, 0, Muted, a);
-    Text("Reach the extraction airlock before time runs out", 668, 574, 20, 0, Muted, a);
+    Text("Each solved cipher reveals a two-digit fragment.", 668, 497, 19, 0, Muted, a);
+    Text("Control requires both cards and both fragments.", 668, 526, 19, 0, Muted, a);
+    Text("Enter Temporal first, then Horizon.", 668, 555, 19, 0, Muted, a);
+    Text("Incorrect submissions accelerate the purge.", 668, 584, 19, 0, Accent, a);
+    Text("Recovering the archive does not stop Protocol Zero.", 668, 613, 19, 0, Muted, a);
     float backX = 120;
     Color backColor = Muted;
     if (backHovered_) {
@@ -1008,16 +1010,18 @@ void Cinematics::DrawResults() const {
     const int elapsed = static_cast<int>(stats_.elapsed);
     const char* labels[]{"MISSION DURATION", "EARTH TIME ELAPSED", "PURGE TIME REMAINING", "HEALTH REMAINING",
                          "GUARDS ELIMINATED", "REINFORCEMENTS SPAWNED", "ACCESS CARDS RECOVERED",
-                         "AUTHORIZATION CLUES", "EXPERIMENT 42 TRANSMISSION"};
+                         "AUTHORIZATION FRAGMENTS", "INCORRECT AUTHENTICATIONS", "PURGE TIME LOST",
+                         "EXPERIMENT 42 TRANSMISSION"};
     const std::string values[]{
         TextFormat("%02d:%02d", elapsed / 60, elapsed % 60), EarthTime(stats_.elapsed),
         TextFormat("%02d:%02d", stats_.remaining / 60, stats_.remaining % 60),
         TextFormat("%d / 3", stats_.health), TextFormat("%d / %d", stats_.eliminated, stats_.guardCount),
         TextFormat("%d", stats_.reinforcements), TextFormat("%d / 2", stats_.cards),
-        TextFormat("%d / 2", stats_.clues), won ? "COMPLETE" : "NOT TRANSMITTED"
+        TextFormat("%d / 2", stats_.fragments), TextFormat("%d", stats_.incorrectSubmissions),
+        TextFormat("%.2f s", stats_.purgeDeducted), won ? "COMPLETE" : "NOT TRANSMITTED"
     };
-    for (int i = 0; i < 9; ++i) {
-        const float y = 248 + 33 * i;
+    for (int i = 0; i < 11; ++i) {
+        const float y = 234 + 28 * i;
         const float row = Win(time_, 0.08f * i, 0.48f + 0.08f * i);
         Text(labels[i], 120, y, 15, 1, Muted, row, 0, Mono);
         Text(values[i].c_str(), 662, y, 19, 1, i == 1 ? Cool : Title, row, 1, Mono);

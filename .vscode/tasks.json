@@ -11,6 +11,7 @@
                 "-std=c++17",
                 "src/main.cpp",
                 "src/Game.cpp",
+                "src/Terminal.cpp",
                 "src/Cinematics.cpp",
                 "src/Player.cpp",
                 "src/TileMap.cpp",
