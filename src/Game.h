@@ -63,7 +63,7 @@ private:
     bool SpawnReinforcement();
     bool CanSpawnAt(TilePosition tile) const;
     void DrawAlarm() const;
-    void DrawMissionResult() const;
+    void CaptureEndingFrame(Cinematics& cinematics) const;
     void ResetRound();
     void Update(float deltaTime, bool escapePressed = false);
     void AttackWithKnife();
@@ -150,7 +150,6 @@ private:
     char password_[5]{};
     int passwordLength_ = 0;
     bool passwordDenied_ = false;
-    bool exitRequested_ = false;
     MissionState missionState_ = Active;
     DefeatReason defeatReason_ = Eliminated;
     double timeRemaining_ = MissionDuration;

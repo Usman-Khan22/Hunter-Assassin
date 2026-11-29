@@ -2,19 +2,37 @@
 
 #include "CinematicFX.h"
 
-enum class Screen { Startup, Opening, Menu, Intelligence, Docking, Playing, Paused };
+enum class Screen { Startup, Opening, Menu, Intelligence, Docking, Playing, Paused, Ending, Results };
+enum class Ending { Extraction, Timeout, Elimination };
+
+struct MissionStats {
+    Ending outcome;
+    double elapsed;
+    int remaining;
+    int health;
+    int eliminated;
+    int guardCount;
+    int reinforcements;
+    int cards;
+    int clues;
+};
 
 class Cinematics {
 public:
     enum FontRole { Body, Dialogue, Heading, Mono, FontCount };
     void Initialize(const char* fontDirectory);
     void Shutdown();
-    void Update(float deltaTime, bool escape = false, bool space = false);
+    void Update(float deltaTime, bool escape = false, bool space = false, int menuKey = 0);
     void Render() const;
     Screen ActiveScreen() const { return screen_; }
     bool ExitRequested() const { return exitRequested_; }
     void Pause();
     bool TakeRestart();
+    void BeginEnding(MissionStats stats, Vector2 playerScreen);
+    bool NeedsFinalFrame() const;
+    float CollapseTime() const;
+    RenderTexture2D FinalFrame() const { return finalFrame_; }
+    void FinishFinalFrame();
     float DockingReveal() const;
     void DrawDockingHandoff(int seconds, double elapsed) const;
     void DrawPause(int seconds, double elapsed, Color clockColor) const;
@@ -28,6 +46,11 @@ private:
     void DrawMenu() const;
     void DrawIntelligence() const;
     void DrawDocking() const;
+    void DrawVictory() const;
+    void DrawTimeout() const;
+    void DrawElimination() const;
+    void DrawResults() const;
+    void UpdateResults(int menuKey);
     void DrawApproach(float cue) const;
     void Text(const char* text, float x, float baseline, float size, float spacing,
               Color color, float alpha = 1, float alignment = 0, FontRole role = Body) const;
@@ -49,11 +72,21 @@ private:
     int pauseSelection_ = 0;
     Screen briefingReturn_ = Screen::Menu;
     bool restartRequested_ = false;
+    int resultSelection_ = 0;
+    MissionStats stats_{};
+    Vector2 playerScreen_{};
+    bool finalFrameReady_ = false;
+    bool greyReady_ = false;
+    bool resultsReady_ = false;
 
     Font fonts_[FontCount]{};
     RenderTexture2D frame_{};
+    RenderTexture2D finalFrame_{};
+    Texture2D greyFrame_{};
     Texture2D earth_{};
     Texture2D kharon_{};
     cfx::Starfield stars_{7};
     cfx::BlackHole hole_{11};
+    cfx::Warp warp_{5};
+    cfx::Debris debris_{9};
 };

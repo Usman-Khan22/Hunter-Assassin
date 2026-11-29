@@ -18,20 +18,24 @@ void Game::Run() {
         cinematics.Initialize(fonts.u8string().c_str());
         cinematics_ = &cinematics;
         bool waitingForRelease = false;
-        while (!exitRequested_ && !cinematics.ExitRequested() && !WindowShouldClose()) {
+        float collapseTime = 0;
+        while (!cinematics.ExitRequested() && !WindowShouldClose()) {
             const float deltaTime = GetFrameTime();
             const Screen previous = cinematics.ActiveScreen();
             // Preserve short transition taps even if press and release land in one input poll.
             bool escape = IsKeyPressed(KEY_ESCAPE);
             bool space = IsKeyPressed(KEY_SPACE);
+            int menuKey = 0;
             int pressed = GetKeyPressed();
             while (pressed != 0) {
                 if (pressed == KEY_ESCAPE) escape = true;
                 if (pressed == KEY_SPACE) space = true;
+                if (pressed == KEY_UP || pressed == KEY_DOWN || pressed == KEY_W || pressed == KEY_S ||
+                    pressed == KEY_ENTER || pressed == KEY_KP_ENTER || pressed == KEY_R) menuKey = pressed;
                 pressed = GetKeyPressed();
             }
             if (previous != Screen::Playing) {
-                cinematics.Update(deltaTime, escape, space);
+                cinematics.Update(deltaTime, escape, space, menuKey);
                 if (cinematics.ExitRequested()) break;
                 if (cinematics.TakeRestart() ||
                     (previous != Screen::Docking && cinematics.ActiveScreen() == Screen::Docking)) {
@@ -43,6 +47,12 @@ void Game::Run() {
                     waitingForRelease = true;
                     Render();
                 } else {
+                    if (cinematics.NeedsFinalFrame()) {
+                        const float next = cinematics.CollapseTime();
+                        player_.AdvanceAnimation(next - collapseTime);
+                        collapseTime = next;
+                        CaptureEndingFrame(cinematics);
+                    }
                     cinematics.Render();
                 }
                 continue;
@@ -63,6 +73,24 @@ void Game::Run() {
                 }
             } else {
                 Update(deltaTime, escape);
+            }
+            if (missionState_ != Active) {
+                Ending outcome = Ending::Extraction;
+                if (missionState_ == Defeat) {
+                    outcome = defeatReason_ == TimeExpired ? Ending::Timeout : Ending::Elimination;
+                }
+                int eliminated = 0;
+                for (const Guard& guard : guards_) {
+                    if (!guard.IsAlive()) ++eliminated;
+                }
+                cinematics.BeginEnding({outcome, elapsedGameplay_, SecondsRemaining(), player_.Health(),
+                                        eliminated, static_cast<int>(guards_.size()), reinforcementCount_,
+                                        cards_[0] + cards_[1], clues_[0] + clues_[1]},
+                                       GetWorldToScreen2D(player_.Position(), camera_));
+                collapseTime = 0;
+                if (cinematics.NeedsFinalFrame()) CaptureEndingFrame(cinematics);
+                cinematics.Render();
+                continue;
             }
             Render();
         }
@@ -619,38 +647,18 @@ void Game::ResetRound() {
 }
 
 void Game::EndMission(MissionState result) {
-    missionState_ = result;
-    events_.Clear();
-    alarmActive_ = false;
-    reinforcementTime_ = -1.0;
-    for (Guard& guard : guards_) {
-        guard.CancelLaserCharge();
-    }
-    pendingExit_ = -1;
-    nearbyDoor_ = -1;
-    CloseTerminal();
+    if (missionState_ == Active) missionState_ = result;
 }
 
 void Game::Update(float deltaTime, bool escapePressed) {
+    if (missionState_ != Active) return;
     const bool terminalWasOpen = activeTerminal_ != NoTerminal;
     const bool escape = escapePressed || IsKeyPressed(KEY_ESCAPE);
-    if (escape && !terminalWasOpen) {
-        exitRequested_ = true;
-        return;
-    }
     if (escape) {
         CloseTerminal();
     }
     if (IsKeyPressed(KEY_F3)) {
         debugVisible_ = !debugVisible_;
-    }
-    if (missionState_ != Active) {
-        if (IsKeyPressed(KEY_R)) {
-            ResetRound();
-        } else if (missionState_ == Defeat && defeatReason_ == Eliminated) {
-            player_.AdvanceAnimation(deltaTime);
-        }
-        return;
     }
     if (!terminalWasOpen && IsKeyPressed(KEY_M)) {
         minimapVisible_ = !minimapVisible_;
@@ -834,13 +842,13 @@ bool Game::SpawnReinforcement() {
 }
 
 void Game::DamagePlayer(int damage) {
+    if (missionState_ != Active) return;
     const int previousHealth = player_.Health();
     player_.TakeDamage(damage);
-    if (player_.Health() < previousHealth && activeTerminal_ != NoTerminal) {
-        CloseTerminal();
-    }
     if (player_.Health() == 0) {
         EndMission(Defeat);
+    } else if (player_.Health() < previousHealth && activeTerminal_ != NoTerminal) {
+        CloseTerminal();
     }
 }
 
@@ -1060,13 +1068,15 @@ void Game::DrawFrame(bool showClock) const {
     EndMode2D();
 
     if (showClock) DrawTimer();
-    if (missionState_ == Active) {
+    const bool frozenEnding = cinematics_ != nullptr && cinematics_->ActiveScreen() == Screen::Ending;
+    if (missionState_ == Active || frozenEnding) {
         DrawAlarm();
-        if (activeTerminal_ == NoTerminal) {
+        if (activeTerminal_ == NoTerminal || frozenEnding) {
             DrawAbilityHud();
         }
     }
-    const bool showMinimap = minimapVisible_ && missionState_ == Active && activeTerminal_ == NoTerminal;
+    const bool showMinimap = minimapVisible_ &&
+                             ((missionState_ == Active && activeTerminal_ == NoTerminal) || frozenEnding);
     if (showMinimap) {
         DrawMinimap();
     }
@@ -1148,13 +1158,17 @@ void Game::DrawFrame(bool showClock) const {
                  x + 12, y + 102, 16, RAYWHITE);
     }
 
-    if (activeTerminal_ != NoTerminal) {
+    if (activeTerminal_ != NoTerminal && missionState_ == Active) {
         DrawTerminal();
     }
-    if (missionState_ != Active &&
-        (animation.pose != CharacterPose::Death || animation.completed)) {
-        DrawMissionResult();
-    }
+}
+
+// Re-render only the collapse pose until 360 ms, then keep the final frame on the GPU.
+void Game::CaptureEndingFrame(Cinematics& cinematics) const {
+    BeginTextureMode(cinematics.FinalFrame());
+    DrawFrame();
+    EndTextureMode();
+    cinematics.FinishFinalFrame();
 }
 
 void Game::DrawMinimap() const {
@@ -1352,44 +1366,6 @@ void Game::DrawAlarm() const {
     if (showNotice) {
         DrawHudText(alarmNotice_, x + 14, 146, 16, Color{245, 211, 119, 255});
     }
-}
-
-void Game::DrawMissionResult() const {
-    const int seconds = SecondsRemaining();
-    const int elapsed = static_cast<int>(elapsedGameplay_);
-    int eliminated = 0;
-    for (const Guard& guard : guards_) {
-        if (!guard.IsAlive()) {
-            ++eliminated;
-        }
-    }
-    const int cardCount = static_cast<int>(cards_[0]) + static_cast<int>(cards_[1]);
-    constexpr Color teal{82, 225, 207, 255};
-    DrawRectangle(0, 0, ScreenWidth, ScreenHeight, Color{13, 19, 25, 225});
-    DrawRectangle(360, 124, 560, 470, Color{20, 29, 43, 255});
-    if (missionState_ == Victory) {
-        DrawText("MISSION COMPLETE", 400, 154, 38, teal);
-        DrawText("You escaped Nexus-7.", 400, 213, 23, RAYWHITE);
-        DrawText("PROTOCOL ZERO OVERRIDDEN", 400, 249, 20, Color{92, 222, 150, 255});
-    } else {
-        DrawText("MISSION FAILED", 400, 154, 38, Color{252, 115, 120, 255});
-        const char* cause = "ASSASSIN ELIMINATED";
-        if (defeatReason_ == TimeExpired) {
-            cause = "TIME EXPIRED";
-        }
-        DrawText(cause, 400, 213, 23, RAYWHITE);
-    }
-    DrawText(TextFormat("Time remaining   %02d:%02d", seconds / 60, seconds % 60), 400, 305, 20, RAYWHITE);
-    DrawText(TextFormat("Time taken       %02d:%02d", elapsed / 60, elapsed % 60), 400, 337, 20, RAYWHITE);
-    DrawText(TextFormat("Guards eliminated   %d/%d", eliminated, static_cast<int>(guards_.size())),
-             400, 369, 20, RAYWHITE);
-    DrawText(TextFormat("Health remaining    %d/%d", player_.Health(), Player::MaxHealth), 400, 401, 20, RAYWHITE);
-    DrawText(TextFormat("Access cards        %d/2", cardCount), 400, 433, 20, RAYWHITE);
-    const char* controls = "R  Retry     ESC  Quit";
-    if (missionState_ == Victory) {
-        controls = "R  Restart     ESC  Quit";
-    }
-    DrawText(controls, 400, 526, 20, teal);
 }
 
 void Game::DrawTerminal() const {

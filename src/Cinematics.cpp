@@ -17,6 +17,11 @@ constexpr float OpeningDuration = 42;
 constexpr float StartupDuration = 2;
 constexpr float MaxCinematicStep = 0.05f;
 constexpr float DockingDuration = 24.7f;
+constexpr float CollapseDuration = 0.36f;
+constexpr float VictoryDuration = 26.2f;
+constexpr float TimeoutDuration = 15.4f;
+constexpr float EliminationDuration = 14.0f;
+constexpr Color SoftRed{240, 149, 149, 255};
 constexpr Vector2 Park{1012, 566};
 constexpr Rectangle BackHit{110, 656, 300, 36};
 const char* const MenuItems[] = {
@@ -25,6 +30,15 @@ const char* const MenuItems[] = {
 const char* const PauseItems[] = {
     "Resume Mission", "Reinitialize Mission", "Mission Intelligence", "Return to Command"
 };
+const char* const ResultsItems[]{"Re-enter Nexus-7", "Return to Command", "Abort Mission"};
+const std::vector<CommLine> VictoryLines{
+    {"Dad?", 14, 12},
+    {"I don't know when you'll hear this.", 15.2f, 22},
+    {"I kept your last message. I still listen to it sometimes.", 17.3f, 22},
+    {"I'm still waiting.", 20.4f, 18}
+};
+const std::vector<CommLine> TerminatedLines{{"Wraith is no longer responding.", 8.2f, 24}};
+const std::vector<CommLine> UnansweredLines{{"Dad? Are you there?", 10.3f, 16}};
 const std::vector<CommLine> EmergencyLines{
     {"Wraith? Can you hear me?", 11, 22},
     {"I've unlocked your detention cell.", 12.7f, 24},
@@ -78,6 +92,27 @@ Color Mix(Color a, Color b, float weight) {
                 static_cast<int>(Lerp(a.g, b.g, weight)),
                 static_cast<int>(Lerp(a.b, b.b, weight)), 1);
 }
+
+float EndingDuration(Ending outcome) {
+    if (outcome == Ending::Extraction) return VictoryDuration;
+    if (outcome == Ending::Timeout) return TimeoutDuration;
+    return EliminationDuration;
+}
+
+void Overlay(Color color, float alpha) {
+    if (alpha > 0) DrawRectangle(0, 0, static_cast<int>(W), static_cast<int>(H), Fade01(color, alpha));
+}
+
+// Adjacent rings approximate the preview's soft radial gradient without a shader.
+void Vignette(Vector2 center, float inner, float outer, float alpha) {
+    constexpr int rings = 30;
+    for (int i = 0; i < rings; ++i) {
+        const float a = i / static_cast<float>(rings);
+        const float b = (i + 1) / static_cast<float>(rings);
+        DrawRing(center, Lerp(inner, outer, a), Lerp(inner, outer, b), 0, 360, 64, Fade01(BLACK, alpha * a));
+    }
+    DrawRing(center, outer, 2000, 0, 360, 64, Fade01(BLACK, alpha));
+}
 }
 
 void Cinematics::Initialize(const char* fontDirectory) {
@@ -105,9 +140,15 @@ void Cinematics::Initialize(const char* fontDirectory) {
         }
     }
     frame_ = LoadRenderTexture(static_cast<int>(W), static_cast<int>(H));
+    finalFrame_ = LoadRenderTexture(static_cast<int>(W), static_cast<int>(H));
+    Image grey = GenImageColor(static_cast<int>(W), static_cast<int>(H), BLACK);
+    if (grey.data != nullptr) {
+        greyFrame_ = LoadTextureFromImage(grey);
+        UnloadImage(grey);
+    }
     earth_ = BakePlanet(true);
     kharon_ = BakePlanet(false);
-    if (frame_.id == 0 || earth_.id == 0 || kharon_.id == 0) {
+    if (frame_.id == 0 || finalFrame_.id == 0 || greyFrame_.id == 0 || earth_.id == 0 || kharon_.id == 0) {
         throw std::runtime_error("Unable to initialize cinematic textures.");
     }
 }
@@ -121,9 +162,16 @@ void Cinematics::Shutdown() {
     if (kharon_.id != 0) UnloadTexture(kharon_);
     if (earth_.id != 0) UnloadTexture(earth_);
     if (frame_.id != 0) UnloadRenderTexture(frame_);
+    if (finalFrame_.id != 0) UnloadRenderTexture(finalFrame_);
+    if (greyFrame_.id != 0) UnloadTexture(greyFrame_);
 }
 
 void Cinematics::Go(Screen screen) {
+    if (screen_ == Screen::Results && screen != Screen::Results) {
+        stats_ = {};
+        finalFrameReady_ = false;
+        greyReady_ = false;
+    }
     screen_ = screen;
     time_ = 0;
     previousMouse_ = GetMousePosition();
@@ -140,7 +188,82 @@ bool Cinematics::TakeRestart() {
     return requested;
 }
 
-void Cinematics::Update(float deltaTime, bool escape, bool space) {
+void Cinematics::BeginEnding(MissionStats stats, Vector2 playerScreen) {
+    stats_ = stats;
+    playerScreen_ = {fminf(W, fmaxf(0, playerScreen.x)), fminf(H, fmaxf(0, playerScreen.y))};
+    finalFrameReady_ = false;
+    greyReady_ = false;
+    resultsReady_ = false;
+    resultSelection_ = 0;
+    Go(Screen::Ending);
+}
+
+bool Cinematics::NeedsFinalFrame() const {
+    return screen_ == Screen::Ending && stats_.outcome != Ending::Extraction && !finalFrameReady_;
+}
+
+float Cinematics::CollapseTime() const {
+    if (stats_.outcome != Ending::Elimination) return 0;
+    return fminf(time_, CollapseDuration);
+}
+
+void Cinematics::FinishFinalFrame() {
+    if (stats_.outcome == Ending::Elimination) {
+        if (time_ < CollapseDuration) return;
+        // A single readback after the collapse supplies the grayscale cross-fade.
+        Image image = LoadImageFromTexture(finalFrame_.texture);
+        if (image.data != nullptr) {
+            ImageColorGrayscale(&image);
+            ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+            if (image.data != nullptr && image.format == PIXELFORMAT_UNCOMPRESSED_R8G8B8A8) {
+                UpdateTexture(greyFrame_, image.data);
+                greyReady_ = true;
+            }
+            UnloadImage(image);
+        }
+    }
+    finalFrameReady_ = true;
+}
+
+void Cinematics::UpdateResults(int menuKey) {
+    const bool clicked = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    const Vector2 mouse = GetMousePosition();
+    const bool moved = mouse.x != previousMouse_.x || mouse.y != previousMouse_.y;
+    previousMouse_ = mouse;
+    if (!resultsReady_) {
+        const int keys[]{KEY_SPACE, KEY_ESCAPE, KEY_ENTER, KEY_KP_ENTER, KEY_R, KEY_UP, KEY_DOWN, KEY_W, KEY_S};
+        for (int key : keys) if (IsKeyDown(key)) return;
+        if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) return;
+        resultsReady_ = true;
+        return;
+    }
+    if (menuKey == KEY_UP || menuKey == KEY_W || IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) {
+        resultSelection_ = (resultSelection_ + 2) % 3;
+    } else if (menuKey == KEY_DOWN || menuKey == KEY_S || IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) {
+        resultSelection_ = (resultSelection_ + 1) % 3;
+    }
+    bool clickedItem = false;
+    for (int i = 0; i < 3; ++i) {
+        if ((moved || clicked) && CheckCollisionPointRec(mouse, {96, 552.0f + 42 * i, 385, 40})) {
+            resultSelection_ = i;
+            clickedItem = clicked;
+        }
+    }
+    const bool retry = menuKey == KEY_R || IsKeyPressed(KEY_R);
+    if (!retry && !clickedItem && menuKey != KEY_ENTER && menuKey != KEY_KP_ENTER &&
+        !IsKeyPressed(KEY_ENTER) && !IsKeyPressed(KEY_KP_ENTER)) return;
+    if (retry || resultSelection_ == 0) {
+        restartRequested_ = true;
+        Go(Screen::Playing);
+    } else if (resultSelection_ == 1) {
+        menuSelection_ = 0;
+        Go(Screen::Menu);
+    } else {
+        exitRequested_ = true;
+    }
+}
+
+void Cinematics::Update(float deltaTime, bool escape, bool space, int menuKey) {
     escape = escape || IsKeyPressed(KEY_ESCAPE);
     space = space || IsKeyPressed(KEY_SPACE);
     // Discard the startup frame's initialization time and never catch up after a stall.
@@ -150,6 +273,14 @@ void Cinematics::Update(float deltaTime, bool escape, bool space) {
     }
     deltaTime = fminf(deltaTime, MaxCinematicStep);
     time_ += deltaTime;
+    if (screen_ == Screen::Ending) {
+        if (escape || space || time_ >= EndingDuration(stats_.outcome)) Go(Screen::Results);
+        return;
+    }
+    if (screen_ == Screen::Results) {
+        UpdateResults(menuKey);
+        return;
+    }
     if (screen_ == Screen::Startup || screen_ == Screen::Opening) {
         const bool skip = space || escape;
         if (skip || (screen_ == Screen::Opening && OpeningCue(time_) >= OpeningDuration)) {
@@ -177,7 +308,8 @@ void Cinematics::Update(float deltaTime, bool escape, bool space) {
     const bool mouseMoved = mouse.x != previousMouse_.x || mouse.y != previousMouse_.y;
     previousMouse_ = mouse;
     const bool clicked = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
-    const bool confirm = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER);
+    const bool confirm = menuKey == KEY_ENTER || menuKey == KEY_KP_ENTER ||
+                         IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER);
     if (screen_ == Screen::Intelligence) {
         backHovered_ = CheckCollisionPointRec(mouse, BackHit);
         if (escape || confirm || (clicked && backHovered_)) Go(briefingReturn_);
@@ -191,9 +323,9 @@ void Cinematics::Update(float deltaTime, bool escape, bool space) {
     }
     int& selection = paused ? pauseSelection_ : menuSelection_;
 
-    if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) {
+    if (menuKey == KEY_UP || menuKey == KEY_W || IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) {
         selection = (selection + 3) % 4;
-    } else if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) {
+    } else if (menuKey == KEY_DOWN || menuKey == KEY_S || IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) {
         selection = (selection + 1) % 4;
     }
 
@@ -681,21 +813,250 @@ void Cinematics::DrawPause(int seconds, double elapsed, Color clockColor) const 
     Text("1 local hour = 70 Earth years", 640, 643, 18, 1, Muted, a, 0.5f, Dialogue);
 }
 
+void Cinematics::DrawVictory() const {
+    const float t = time_;
+    const float space = 1 - Win(t, 6, 6.6f);
+    if (space > 0) {
+        const Lens lens{900, 250, 70};
+        stars_.Draw(t, space, 0, &lens);
+        hole_.Draw(t, lens.x, lens.y, lens.r, space);
+        Station(t, 330, 470, 40, space);
+        const Vector2 port = StationPort(330, 470, 40);
+        const Vector2 start{port.x + 10, port.y}, turn{760, 600}, end{1420, 140};
+        const float progress = powf(Win(t, 2.4f, 5.9f), 1.6f);
+        const Vector2 position = Bezier(start, turn, end, progress);
+        const Vector2 ahead = Bezier(start, turn, end, fminf(1, progress + 0.01f));
+        Vector2 previous = start;
+        for (int i = 0; i <= 40; ++i) {
+            const float sample = t - (40 - i) * 0.035f;
+            const Vector2 point = Bezier(start, turn, end, powf(Win(sample, 2.4f, 5.9f), 1.6f));
+            if (i > 0 && (point.x != previous.x || point.y != previous.y)) {
+                DrawLineEx(previous, point, 2.2f, Rgba(133, 183, 235, space * 0.75f * i / 41));
+            }
+            previous = point;
+        }
+        float heading = 0;
+        if (progress > 0 && progress < 1) heading = atan2f(ahead.y - position.y, ahead.x - position.x);
+        Shuttle(t, position.x, position.y, heading, 1.5f, space, t < 2.4f ? 0.2f : 1);
+    }
+    warp_.Draw(t, Win(t, 6, 6.4f) * (1 - Win(t, 9.4f, 10.2f)));
+    Overlay(Color{230, 241, 251, 255}, 0.55f * fmaxf(0, 1 - fabsf(t - 7.7f) / 0.45f));
+
+    if (t < 2.4f) {
+        const int half = static_cast<int>(640 * (1 - Ease(Win(t, 0.9f, 2.4f))));
+        if (half > 0) {
+            for (int i = 0; i < 2; ++i) {
+                const int x = i == 0 ? 0 : 1280 - half;
+                DrawRectangle(x, 0, half, 720, Color{27, 33, 43, 255});
+                for (int y = 120; y < 720; y += 240) {
+                    DrawRectangle(x, y, half, 4, Color{37, 45, 57, 255});
+                }
+                for (int y = 60; y < 720 && half > 75; y += 120) {
+                    DrawCircle(x + 30, y, 3, Color{47, 56, 70, 255});
+                    DrawCircle(x + half - 36, y, 3, Color{47, 56, 70, 255});
+                }
+                const int width = half < 30 ? half : 30;
+                const int edge = i == 0 ? half - width : x;
+                DrawRectangle(edge, 0, width, 720, Color{27, 18, 6, 255});
+                BeginScissorMode(edge, 0, width, 720);
+                for (int y = -26; y < 720; y += 26) {
+                    DrawLineEx({static_cast<float>(edge), static_cast<float>(y)},
+                               {static_cast<float>(edge + width), y + 15.0f}, 8, Color{186, 117, 23, 255});
+                }
+                EndScissorMode();
+            }
+        }
+        const std::string label = Typed("EXTRACTION AUTHORIZED", t, 0.15f, 30);
+        Text(label.c_str(), 640, 368, 22, 5, Success, 1 - Win(t, 0.9f, 1.4f), 0.5f, Mono);
+    }
+    if (t > 8.4f) {
+        const float arriving = Win(t, 8.6f, 10.2f);
+        stars_.Draw(t, arriving);
+        DrawPlanet(earth_, 930, 380, Lerp(130, 150, Win(t, 8.6f, 13)),
+                   arriving * (1 - 0.6f * Win(t, 13, 13.8f)));
+    }
+    if (t > 9.6f && t < 13.5f) {
+        const float a = Win(t, 9.6f, 10) * (1 - Win(t, 13, 13.5f));
+        const float progress = Ease(Win(t, 10, 12.6f));
+        Text(progress < 1 ? "EXPERIMENT 42 - UPLOADING" : "EXPERIMENT 42 - UPLOADED",
+             120, 300, 20, 2, Success, a, 0, Mono);
+        DrawRectangle(120, 324, 420, 6, Fade01(Color{28, 42, 51, 255}, a));
+        DrawRectangle(120, 324, static_cast<int>(420 * progress), 6, Fade01(Success, a));
+        Text(TextFormat("%d%%", progress < 1 ? static_cast<int>(progress * 100) : 100),
+             540, 356, 16, 1, Muted, a, 1, Mono);
+        Text("RELAY - EARTH DEEP-SPACE ARRAY", 120, 356, 15, 1, Muted, a, 0, Mono);
+        Text("TRANSFER COMPLETE", 120, 420, 34, 3, Success,
+             Win(t, 12.7f, 13.1f) * (1 - Win(t, 13, 13.5f)), 0, Heading);
+    }
+    if (t > 13 && t < 22.4f) {
+        const std::string earth = "EARTH TIME " + EarthTime(stats_.elapsed);
+        CommPanel(t, t, {230, 150, 820, 400}, ThemePersonal(), Win(t, 13, 13.8f) * (1 - Win(t, 21.8f, 22.4f)),
+                  "PERSONAL MESSAGE - RECEIVED FROM EARTH", earth.c_str(), "EARTH - HOME", VictoryLines,
+                  Speaking(VictoryLines, t), 0, fonts_[Mono], fonts_[Dialogue]);
+    }
+    Text("Some promises transcend time.", 640, 372, 34, 1, Title,
+         Win(t, 22.3f, 23.3f) * (1 - Win(t, 25.4f, 26.1f)), 0.5f, Dialogue);
+}
+
+void Cinematics::DrawTimeout() const {
+    const float t = time_;
+    if (t < 2.7f) {
+        const float shake = 3 * (1 - Win(t, 0, 1.6f));
+        const float seed = floorf(t * 30);
+        DrawTextureRec(finalFrame_.texture, {0, 0, W, -H},
+                       {(Hash(seed) - 0.5f) * 2 * shake, (Hash(seed + 7) - 0.5f) * 2 * shake}, WHITE);
+        Overlay(Danger, 0.16f + 0.04f * sinf(t * TAU * 0.6f));
+        Vignette({640, 360}, 260, 760, 0.8f);
+        Text("00:00", 640, 370, 110, 2, RAYWHITE, Win(t, 0.2f, 0.5f), 0.5f, Mono);
+        const std::string warning = Typed("PROTOCOL ZERO COMPLETE", t, 0.8f, 30);
+        Text(warning.c_str(), 640, 430, 22, 7, SoftRed, 1, 0.5f, Mono);
+        return;
+    }
+    const Lens lens{640, 330, 80};
+    const Vector2 station{640 + 300 * cosf(0.5f), 330 + 126 * sinf(0.5f)};
+    const float explosion = t - 3;
+    stars_.Draw(t, 1, 0, &lens);
+    hole_.Draw(t, lens.x, lens.y, lens.r, 1, 0.7f * sinf(PI * Win(t, 4.6f, 8.2f)));
+    if (explosion < 0) Station(t, station.x, station.y, 34, 1, Danger, true);
+    else {
+        debris_.Draw(explosion, lens.x, lens.y, lens.r, 0.5f, 300);
+        const float flash = 1 - Win(explosion, 0, 0.6f);
+        if (flash > 0) CircleGlow(station, 30 + 90 * (1 - flash), Rgba(255, 236, 200, flash), BLANK);
+    }
+    Overlay(WHITE, 0.7f * (1 - Win(t, 2.7f, 3.1f)));
+    const float fade = 1 - Win(t, 14.8f, 15.4f);
+    Overlay(BLACK, 0.82f * Win(t, 8.4f, 9.2f));
+    if (t > 8.9f) {
+        const float a = Win(t, 8.9f, 9.1f) * fade;
+        const float glitch = 1 - Win(t, 8.9f, 9.4f);
+        Text("SIGNAL LOST", 640 + 14 * glitch * (Hash(floorf(t * 24)) - 0.5f), 254,
+             46, 5, Danger, a * glitch, 0.5f, Heading);
+        Text("SIGNAL LOST", 640, 252, 46, 5, Title, a, 0.5f, Heading);
+        Text("NEXUS-7 DESTROYED", 640, 292, 18, 4, SoftRed, Win(t, 9.3f, 9.6f) * fade, 0.5f, Mono);
+        const char* lines[]{"Experiment 42 was erased.", "Earth kept waiting. The signal never came.",
+                            "The promise remained unfulfilled."};
+        const float starts[]{9.9f, 11, 12.6f};
+        for (int i = 0; i < 3; ++i) {
+            const std::string line = Typed(lines[i], t, starts[i], i == 2 ? 24 : 26);
+            Text(line.c_str(), 640, 362 + 40 * i, 26, 1, Title, fade, 0.5f, Dialogue);
+        }
+        const std::string earth = "EARTH TIME ELAPSED   " + EarthTime(stats_.elapsed);
+        Text(earth.c_str(), 640, 506, 17, 2, Muted, Win(t, 13.6f, 14) * fade, 0.5f, Mono);
+    }
+}
+
+void Cinematics::DrawElimination() const {
+    const float t = time_;
+    stars_.Draw(t, Win(t, 2.6f, 4));
+    if (t < 5.8f) {
+        const float pull = Ease(Win(t, 2.4f, 5.2f));
+        const float scale = 1 - 0.7f * pull;
+        const float a = 1 - Win(t, 4.4f, 5.6f);
+        const Rectangle dest{playerScreen_.x * (1 - scale), playerScreen_.y * (1 - scale), W * scale, H * scale};
+        DrawTexturePro(finalFrame_.texture, {0, 0, W, -H}, dest, {}, 0, Fade01(WHITE, a));
+        if (greyReady_) {
+            DrawTexturePro(greyFrame_, {0, 0, W, -H}, dest, {}, 0, Rgba(204, 204, 204, a * Win(t, 0.5f, 2.3f)));
+        } else {
+            DrawRectangleRec(dest, Fade01(BLACK, a * 0.4f * Win(t, 0.5f, 2.3f)));
+        }
+        if (t > 0.6f && a > 0) {
+            const float radius = Lerp(900, 230, Ease(Win(t, 0.6f, 3)));
+            Vignette({Lerp(playerScreen_.x, 640, pull), Lerp(playerScreen_.y, 360, pull)},
+                     radius * 0.35f, radius, 0.95f * a);
+        }
+    }
+    if (t > 6.2f && t < 9.8f) {
+        const float a = Win(t, 6.3f, 6.9f) * (1 - Win(t, 9.2f, 9.8f));
+        const float lost = Win(t, 7.6f, 7.9f);
+        const float heartbeat = 1 - Win(t, 6.6f, 7.6f);
+        CommPanel(t, t, {230, 150, 820, 360}, ThemeTerminated(), a,
+                  "OPERATIVE WRAITH / CONNECTION TERMINATED", "VITALS - NONE",
+                  "SUIT TELEMETRY - BIOMETRIC LINK", TerminatedLines, 0,
+                  t >= 7.6f ? 1 : 0, fonts_[Mono], fonts_[Dialogue], heartbeat);
+        Text("SIGNAL LOST", 640, 284, 22, 4, SoftRed, a * lost, 0.5f, Mono);
+    }
+    if (t > 9.6f) {
+        const float fade = 1 - Win(t, 13.4f, 14);
+        const float a = Win(t, 9.7f, 10.3f) * fade;
+        CommPanel(t, t, {290, 170, 700, 270}, ThemePersonal(), a, "INCOMING - PERSONAL MESSAGE - EARTH",
+                  fmodf(t, 1.2f) < 0.8f ? "NO RESPONSE" : "", "EARTH - HOME", UnansweredLines,
+                  Speaking(UnansweredLines, t), 0, fonts_[Mono], fonts_[Dialogue]);
+        const int elapsed = static_cast<int>(stats_.elapsed);
+        const std::string earth = "EARTH TIME ELAPSED  " + EarthTime(stats_.elapsed) +
+                                  TextFormat("     -     MISSION TIME  %02d:%02d", elapsed / 60, elapsed % 60);
+        Text(earth.c_str(), 640, 500, 17, 1, Muted, Win(t, 11.6f, 12) * fade, 0.5f, Mono);
+    }
+}
+
+void Cinematics::DrawResults() const {
+    const bool won = stats_.outcome == Ending::Extraction;
+    const bool timeout = stats_.outcome == Ending::Timeout;
+    const float a = Win(time_, 0, 0.5f);
+    stars_.Draw(time_, won ? 0.9f : 0.45f);
+    if (won) DrawPlanet(earth_, 1010, 380, 120, 0.8f);
+    if (timeout) hole_.Draw(time_, 1000, 360, 60, 0.35f);
+    const Color accent = won ? Success : SoftRed;
+    const char* subtitle = won ? "EXPERIMENT 42 RECOVERED" : "OPERATIVE WRAITH - CONNECTION TERMINATED";
+    const char* closing = won ? "They tried to bury the future. You brought it home." : "Wraith is no longer responding.";
+    if (timeout) {
+        subtitle = "PROTOCOL ZERO COMPLETE - NEXUS-7 DESTROYED";
+        closing = "The promise remained unfulfilled.";
+    }
+    Text(won ? "EXTRACTION SUCCESSFUL" : "MISSION FAILED", 120, 123, 40, 4, accent, a, 0, Heading);
+    Text(subtitle, 122, 157, 16, 2, accent, a, 0, Mono);
+    Text(closing, 120, 205, 24, 1, Title, Win(time_, 0.2f, 0.8f), 0, Dialogue);
+    const int elapsed = static_cast<int>(stats_.elapsed);
+    const char* labels[]{"MISSION DURATION", "EARTH TIME ELAPSED", "PURGE TIME REMAINING", "HEALTH REMAINING",
+                         "GUARDS ELIMINATED", "REINFORCEMENTS SPAWNED", "ACCESS CARDS RECOVERED",
+                         "AUTHORIZATION CLUES", "EXPERIMENT 42 TRANSMISSION"};
+    const std::string values[]{
+        TextFormat("%02d:%02d", elapsed / 60, elapsed % 60), EarthTime(stats_.elapsed),
+        TextFormat("%02d:%02d", stats_.remaining / 60, stats_.remaining % 60),
+        TextFormat("%d / 3", stats_.health), TextFormat("%d / %d", stats_.eliminated, stats_.guardCount),
+        TextFormat("%d", stats_.reinforcements), TextFormat("%d / 2", stats_.cards),
+        TextFormat("%d / 2", stats_.clues), won ? "COMPLETE" : "NOT TRANSMITTED"
+    };
+    for (int i = 0; i < 9; ++i) {
+        const float y = 248 + 33 * i;
+        const float row = Win(time_, 0.08f * i, 0.48f + 0.08f * i);
+        Text(labels[i], 120, y, 15, 1, Muted, row, 0, Mono);
+        Text(values[i].c_str(), 662, y, 19, 1, i == 1 ? Cool : Title, row, 1, Mono);
+        DrawRectangle(120, static_cast<int>(y + 8), 542, 1, Fade01(Muted, 0.28f * row));
+    }
+    for (int i = 0; i < 3; ++i) {
+        const float y = 581 + 42 * i;
+        const float itemAlpha = Win(time_, 0.25f + i * 0.1f, 0.75f + i * 0.1f);
+        const bool selected = i == resultSelection_;
+        if (selected && fmodf(time_, 1.05f) < 0.8f) Text(">", 96, y, 24, 1, accent, itemAlpha);
+        Text(ResultsItems[i], selected ? 132 : 120, y, 25, 1, selected ? Title : Muted, itemAlpha);
+    }
+    Text("R  RE-ENTER", 1240, 681, 16, 1, Muted, a, 1, Mono);
+}
+
 void Cinematics::Render() const {
     // Render offscreen only when interference needs to sample the completed frame.
     float interference = 0;
     if (screen_ == Screen::Opening) interference = InterferenceAmount(OpeningCue(time_));
     const bool docking = screen_ == Screen::Docking;
+    const bool ending = screen_ == Screen::Ending;
     const float cue = DockingCue(time_);
     if (docking) {
         if (cue < 10.6f) interference = 0.5f * Win(cue, 9.3f, 9.6f) * (1 - Win(cue, 10.2f, 10.6f));
         else interference = (0.12f + 0.5f * Win(cue, 18.9f, 19.4f)) * (1 - Win(cue, 19.5f, 19.9f));
     }
+    if (ending && stats_.outcome == Ending::Elimination) {
+        interference = 0.45f * Win(time_, 4.2f, 4.5f) * (1 - Win(time_, 5, 5.5f));
+    }
+    if (ending && stats_.outcome == Ending::Timeout) {
+        interference = 0.28f * Win(time_, 8.4f, 8.9f) * (1 - Win(time_, 9.3f, 9.55f));
+    }
     if (interference > 0.01f) {
         BeginTextureMode(frame_);
         ClearBackground(docking && cue >= 10.6f ? BLACK : Space);
         Begin2D();
-        if (docking) DrawDocking();
+        if (ending && stats_.outcome == Ending::Elimination) DrawElimination();
+        else if (ending) DrawTimeout();
+        else if (docking) DrawDocking();
         else DrawOpening();
         End2D();
         EndTextureMode();
@@ -716,6 +1077,12 @@ void Cinematics::Render() const {
     if (screen_ == Screen::Opening) DrawOpening();
     else if (screen_ == Screen::Menu) DrawMenu();
     else if (screen_ == Screen::Intelligence) DrawIntelligence();
+    else if (screen_ == Screen::Results) DrawResults();
+    else if (ending) {
+        if (stats_.outcome == Ending::Extraction) DrawVictory();
+        else if (stats_.outcome == Ending::Timeout) DrawTimeout();
+        else DrawElimination();
+    }
     else if (docking) {
         DrawDocking();
         if (cue >= 10.4f && cue < 10.6f) DrawRectangle(0, 0, 1280, 720, BLACK);

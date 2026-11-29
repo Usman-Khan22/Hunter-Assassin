@@ -344,7 +344,7 @@ struct CommLine { std::string text; float at, cps; Color color = BLANK; };
 // Panel frame, header, waveform and typed lines. speak = 0..1 (waveform amplitude), flat = 0..1.
 inline void CommPanel(float cue, float motion, Rectangle r, const CommTheme& th, float a, const char* header,
                       const char* right, const char* channel, const std::vector<CommLine>& lines,
-                      float speak, float flat, Font mono, Font dialogue) {
+                      float speak, float flat, Font mono, Font dialogue, float heartbeat = 0) {
     if (a <= 0) return;
     DrawRectangleRec(r, Rgba(5, 8, 12, 0.9f * a));
     DrawRectangleLinesEx(r, 1, Fade01(th.dim, 0.55f * a));
@@ -367,6 +367,12 @@ inline void CommPanel(float cue, float motion, Rectangle r, const CommTheme& th,
         float xx = x0 + i * 3, env = sinf(PI * i / n), A = 0.06f + 0.94f * speak;
         float v = A * env * (0.55f * sinf(xx * 0.045f + motion * 9) + 0.3f * sinf(xx * 0.11f - motion * 13) +
                              0.35f * (Hash(i + fr * 977) - 0.5f) * (0.3f + speak));
+        if (heartbeat > 0) {
+            const float p = fmodf(i * 0.027f - motion * 1.4f + 32, 1);
+            v = heartbeat * (0.2f * (1 - fabsf(Win(p, 0.33f, 0.43f) * 2 - 1))
+                - 0.95f * (1 - fabsf(Win(p, 0.43f, 0.51f) * 2 - 1))
+                + 0.4f * (1 - fabsf(Win(p, 0.51f, 0.6f) * 2 - 1)));
+        }
         v *= 1 - flat;
         Vector2 p{xx, wy + v * wh};
         if (i) DrawLineEx(prev, p, 1.6f, Fade01(th.wave, a));
