@@ -1,0 +1,16 @@
+cinematic_demo.exe --bench   (600 frames per scene, no frame cap, 1280x720 render texture + present)
+Machine: Intel Core i5-8265U, Intel UHD Graphics 620 (integrated), Windows 11, raylib 5.5, g++ -O2
+Three consecutive runs, no other heavy programs running:
+
+scene                         run 1     run 2     run 3
+1 menu backdrop + text        4.58 ms   4.30 ms   4.45 ms
+2 intercepted transmission    1.81 ms   1.77 ms   1.75 ms
+3 warp jump                   1.84 ms   1.79 ms   1.81 ms
+4 station destruction         3.41 ms   3.33 ms   3.19 ms
+
+The 60 fps budget is 16.7 ms per frame. The heaviest scene (menu: 220 lensed stars, black hole with
+2 x 2,808 disk-band vertices + 5,184 lensed-arch vertices + 450 particles, station, shuttle, text)
+uses about 27% of it on integrated graphics.
+
+Note: an earlier run measured while headless Edge was exporting GIFs in the background gave noisy
+numbers (6-12 ms) and used the older DrawRing disk band. Those numbers are superseded by the ones above.

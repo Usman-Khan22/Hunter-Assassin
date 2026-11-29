@@ -1,5 +1,6 @@
 #include "Game.h"
 #include "Artwork.h"
+#include "Cinematics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -10,11 +11,46 @@
 #include <stdexcept>
 
 void Game::Run() {
+    Cinematics cinematics;
     Initialize();
-    while (!exitRequested_ && !WindowShouldClose()) {
-        Update(GetFrameTime());
-        Render();
+    try {
+        const auto fonts = std::filesystem::u8path(GetApplicationDirectory()) / "assets" / "fonts";
+        cinematics.Initialize(fonts.u8string().c_str());
+        bool waitingForRelease = false;
+        while (!exitRequested_ && !cinematics.ExitRequested() && !WindowShouldClose()) {
+            const float deltaTime = GetFrameTime();
+            if (cinematics.ActiveScreen() != Screen::Playing) {
+                cinematics.Update(deltaTime);
+                if (cinematics.ExitRequested()) break;
+                if (cinematics.ActiveScreen() != Screen::Playing) {
+                    cinematics.Render();
+                    continue;
+                }
+                ResetRound();
+                waitingForRelease = true;
+                Render();
+                continue;
+            }
+            // Quarantine held front-end inputs before starting the mission clock.
+            if (waitingForRelease) {
+                const int keys[] = {KEY_W, KEY_A, KEY_S, KEY_D, KEY_SPACE, KEY_ESCAPE,
+                                    KEY_E, KEY_Q, KEY_LEFT_SHIFT, KEY_M, KEY_F3, KEY_R,
+                                    KEY_ENTER, KEY_KP_ENTER};
+                waitingForRelease = false;
+                for (int key : keys) {
+                    if (IsKeyDown(key)) waitingForRelease = true;
+                }
+            } else {
+                Update(deltaTime);
+            }
+            Render();
+        }
+    } catch (...) {
+        cinematics.Shutdown();
+        Shutdown();
+        throw;
     }
+    cinematics.Shutdown();
     Shutdown();
 }
 
@@ -32,13 +68,16 @@ void Game::Initialize() {
     if (!IsWindowReady()) {
         throw std::runtime_error("Unable to initialize the game window.");
     }
+    SetExitKey(KEY_NULL);
     try {
+        BeginDrawing();
+        ClearBackground(BLACK);
+        EndDrawing();
         LoadArtwork(assets / "png");
     } catch (...) {
         Shutdown();
         throw;
     }
-    SetExitKey(KEY_NULL);
     SetTargetFPS(60);
 }
 

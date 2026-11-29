@@ -1,0 +1,1354 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Protocol Zero cinematic preview</title>
+<style>
+:root{--bg:#04050A;--panel:#0b0f16;--line:#1f2a36;--text:#DCE6FF;--muted:#8FA3B8;--acc:#E8913A}
+*{box-sizing:border-box}
+body{margin:0;background:#020306;color:var(--text);font:14px "Segoe UI",Arial,sans-serif}
+#wrap{max-width:1280px;margin:0 auto;padding:12px 12px 24px}
+#scenes,#ctl,#hudctl{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:8px 0}
+button{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 10px;font:inherit;cursor:pointer}
+button:hover{border-color:#3a4a5c}
+button.on{border-color:var(--acc);color:#fff}
+#cv{display:block;width:100%;height:auto;aspect-ratio:16/9;background:var(--bg);border-radius:6px;outline:none}
+#scrub{flex:1;min-width:160px}
+#time{font-family:Consolas,monospace;color:var(--muted);min-width:120px;text-align:right}
+label{color:var(--muted);display:flex;gap:6px;align-items:center}
+#note{color:var(--muted);font-size:13px;line-height:1.5;margin-top:6px}
+#hudctl{display:none}
+.sep{width:1px;height:22px;background:var(--line);margin:0 4px}
+</style>
+</head>
+<body>
+<div id="wrap">
+<div id="scenes"></div>
+<canvas id="cv" width="1280" height="720" tabindex="0"></canvas>
+<div id="ctl">
+  <button id="play">Pause</button>
+  <button id="replay">Replay</button>
+  <button id="skip">Skip</button>
+  <input id="scrub" type="range" min="0" max="1000" value="0">
+  <span id="time">0.0 / 0.0 s</span>
+  <span class="sep"></span>
+  <label><input id="chain" type="checkbox" checked> Chain scenes</label>
+  <label>Speed <select id="speed"><option>0.5</option><option selected>1</option><option>2</option></select></label>
+</div>
+<div id="hudctl">
+  <button id="hWrong">Wrong answer (&minus;15 s)</button>
+  <button id="hAlarm">Toggle alarm</button>
+  <button id="hCloak">Use cloak</button>
+  <button id="hPause">Pause (Esc)</button>
+  <span class="sep"></span>
+  <button id="hWin">End: victory</button>
+  <button id="hTime">End: timeout</button>
+  <button id="hDead">End: eliminated</button>
+</div>
+<div id="note"></div>
+</div>
+<script>
+"use strict";
+// ---------------------------------------------------------------------------
+// Constants, palette, helpers
+// ---------------------------------------------------------------------------
+const W = 1280, H = 720;
+const cv = document.getElementById('cv');
+let g = cv.getContext('2d');   // 'let' so frozen-frame capture can temporarily draw into another context
+const P = {bg:'#04050A', star:'#DCE6FF', title:'#F4E8D2', acc:'#E8913A', muted:'#8FA3B8', dim:'#5D6B78',
+  term:'#9FE1CB', ok:'#5DCAA5', danger:'#E24B4A', amber:'#FAC775', softRed:'#F09595', cool:'#CFE3F5'};
+const SANS = '"Segoe UI", "Helvetica Neue", Arial, sans-serif';
+const MONO = 'Consolas, "Cascadia Mono", "Courier New", monospace';
+const TAU = Math.PI * 2;
+const cl = v => v < 0 ? 0 : v > 1 ? 1 : v;
+const lerp = (a, b, k) => a + (b - a) * k;
+const ease = k => (k = cl(k), k < .5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2);   // easeInOutCubic
+const easeOut = k => 1 - Math.pow(1 - cl(k), 3);
+const easeIn = k => Math.pow(cl(k), 3);
+const win = (t, a, b) => cl((t - a) / (b - a));                     // 0 to 1 between a and b
+const fade = (t, a, b, fi, fo) => Math.min(win(t, a, a + fi), 1 - win(t, b - fo, b)); // fade in at a, out by b
+const hash = n => { const x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
+function rng(seed){ let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) >>> 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const pad = (n, w) => String(Math.max(0, Math.floor(n))).padStart(w, '0');
+const mmss = s => { s = Math.max(0, Math.ceil(s - 1e-6)); return pad(s / 60, 2) + ':' + pad(s % 60, 2); };
+
+// Time dilation: 1 local hour = 70 Earth years, 365.25 days per year.
+const DAYS_PER_SEC = 70 * 365.25 / 3600;   // about 7.102 Earth days per gameplay second
+function earthStr(elapsed){
+  const days = elapsed * DAYS_PER_SEC;
+  const y = Math.floor(days / 365.25);
+  const d = Math.floor(days - y * 365.25);
+  return '+' + y + 'y ' + pad(d, 3) + 'd';
+}
+const MISSION = 240; // seconds
+
+function font(o){
+  const s = o.s || 16, w = o.w || 400;
+  if (o.f === 'mono') return `${w} ${s}px ${MONO}`;
+  if (o.f === 'ital') return `italic ${o.w || 300} ${s}px ${SANS}`;
+  return `${w} ${s}px ${SANS}`;
+}
+function tx(s, x, y, o = {}){
+  const a = o.a == null ? 1 : o.a;
+  if (!s || a <= 0.003) return;
+  g.save();
+  g.globalAlpha = cl(a);
+  g.font = font(o);
+  g.fillStyle = o.c || P.title;
+  g.textAlign = o.al || 'left';
+  g.textBaseline = 'alphabetic';
+  g.letterSpacing = (o.ls || 0) + 'px';
+  g.fillText(s, x, y);
+  g.restore();
+}
+function tw(s, o){ g.save(); g.font = font(o); g.letterSpacing = (o.ls || 0) + 'px'; const w = g.measureText(s).width; g.restore(); return w; }
+// Typewriter: characters visible at time t when typing starts at `at` with `cps` characters per second.
+const typed = (s, t, at, cps) => s.slice(0, Math.max(0, Math.floor((t - at) * cps)));
+const typeEnd = (s, at, cps) => at + s.length / cps;
+
+function circle(x, y, r){ g.beginPath(); g.arc(x, y, r, 0, TAU); }
+function vignette(cx, cy, r0, r1, a){
+  if (a <= 0) return;
+  const gr = g.createRadialGradient(cx, cy, r0, cx, cy, r1);
+  gr.addColorStop(0, 'rgba(0,0,0,0)'); gr.addColorStop(1, `rgba(0,0,0,${a})`);
+  g.fillStyle = gr; g.fillRect(0, 0, W, H);
+}
+function overlay(col, a){ if (a <= 0) return; g.save(); g.globalAlpha = cl(a); g.fillStyle = col; g.fillRect(0, 0, W, H); g.restore(); }
+
+// Communication interference: copies thin horizontal strips of the finished frame sideways
+// and adds faint noise lines. raylib: draw the scene into a RenderTexture2D, then DrawTextureRec strips.
+function interfere(amt, t){
+  if (amt <= 0.01) return;
+  const fr = Math.floor(t * 24), n = Math.floor(3 + amt * 9);
+  for (let i = 0; i < n; i++){
+    const y = Math.floor(hash(fr * 31 + i) * H), hh = 3 + Math.floor(hash(fr * 17 + i * 3) * 22 * amt);
+    const dx = (hash(fr * 7 + i * 11) - .5) * 70 * amt;
+    g.drawImage(cv, 0, y, W, hh, dx, y, W, hh);
+  }
+  for (let i = 0; i < n * 3; i++){
+    const y = hash(fr * 13 + i * 5) * H, v = Math.floor(120 + hash(fr + i * 7) * 120);
+    g.fillStyle = `rgba(${v},${v},${v},${0.12 * amt})`;
+    g.fillRect(0, y, W, 1 + hash(i + fr) * 2);
+  }
+}
+// Controlled glitch text: red/teal offset copies; an occasional shifted slice only while intensity is high.
+function glitchTx(s, x, y, o, k, t){
+  const fr = Math.floor(t * 30);
+  if (k > 0.02){
+    const j = k * 4;
+    tx(s, x - j - (hash(fr) * 2 - 1) * j, y, {...o, c:'rgba(226,75,74,0.85)'});
+    tx(s, x + j + (hash(fr + 5) * 2 - 1) * j, y, {...o, c:'rgba(93,202,165,0.6)'});
+  }
+  tx(s, x, y, o);
+  if (k > 0.3 && hash(fr * 3) < 0.35){
+    const sz = o.s || 16, by = y - sz + hash(fr * 9) * sz;
+    g.save(); g.beginPath(); g.rect(0, by, W, 3 + hash(fr * 2) * 6); g.clip();
+    g.fillStyle = P.bg; g.fillRect(0, by, W, 10);
+    tx(s, x + (hash(fr * 4) - .5) * 30 * k, y, o); g.restore();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Reusable component: Starfield (220 stars, 3 parallax layers)
+// ---------------------------------------------------------------------------
+class Starfield {
+  constructor(seed, n = 220){
+    const r = rng(seed); this.s = [];
+    for (let i = 0; i < n; i++){
+      const L = i % 3;
+      this.s.push({x:r() * W, y:r() * H, L, sz:[0.9, 1.3, 1.9][L], v:[3, 7, 14][L],
+        a:[0.45, 0.7, 1][L] * (0.7 + 0.3 * r()), tw:0.6 + r() * 1.6, ph:r() * TAU});
+    }
+  }
+  // o.a alpha, o.off extra pan in px (layer weighted), o.lens {x,y,r}, o.pulse {x,y,r,amp}
+  draw(t, o = {}){
+    const al = o.a == null ? 1 : o.a; if (al <= 0) return;
+    const off = o.off || 0, lens = o.lens, pulse = o.pulse;
+    g.save(); g.fillStyle = P.star; g.strokeStyle = P.star;
+    for (const s of this.s){
+      let x = ((s.x - s.v * t - off * (0.35 + 0.35 * s.L)) % W + W) % W, y = s.y;
+      let a = al * s.a * (0.7 + 0.3 * Math.sin(t * s.tw + s.ph)), st = 0, ux = 0, uy = 0;
+      if (lens){
+        const dx = x - lens.x, dy = y - lens.y, d = Math.hypot(dx, dy) || 1, R = lens.r;
+        if (d < R * 1.15) continue;
+        if (d < R * 3.2){
+          const k = R * R * 1.2 / d; x += dx / d * k; y += dy / d * k;
+          const f = 1 - d / (R * 3.2); st = f * f * R * 0.2; ux = -dy / d; uy = dx / d; a *= 1 + f * 0.4;
+        }
+      }
+      if (pulse){
+        const dx = x - pulse.x, dy = y - pulse.y, d = Math.hypot(dx, dy) || 1;
+        const w = Math.exp(-Math.pow((d - pulse.r) / 40, 2)) * pulse.amp; x += dx / d * w; y += dy / d * w;
+      }
+      g.globalAlpha = cl(a);
+      if (st > 0.6){ g.lineWidth = s.sz * 0.8; g.beginPath(); g.moveTo(x - ux * st, y - uy * st); g.lineTo(x + ux * st, y + uy * st); g.stroke(); }
+      else g.fillRect(x - s.sz / 2, y - s.sz / 2, s.sz, s.sz);
+    }
+    g.restore();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Reusable component: Acheron black hole (procedural, ordinary 2D drawing)
+// rs = shadow radius in px. Disk spans 1.35 rs to 2.65 rs, tilt 0.16.
+// ---------------------------------------------------------------------------
+const TILT = 0.16;
+function diskRGB(k){ const q = cl((k - 1.35) / 1.3); return [255, Math.round(236 - 120 * q), Math.round(205 - 170 * q)]; }
+class BlackHole {
+  constructor(seed){
+    const r = rng(seed); this.p = [];
+    for (let i = 0; i < 450; i++){
+      const k = 1.35 + Math.pow(r(), 0.8) * 1.3;
+      this.p.push({a:r() * TAU, k, w:0.55 * Math.pow(1.35 / k, 1.5) * (0.85 + 0.3 * r()), sz:0.8 + r() * 1.4, b:0.6 + 0.4 * r()});
+    }
+  }
+  // Angular colour ramp: alpha(theta) sampled every 10 degrees. Canvas uses a conic gradient;
+  // raylib draws the same ring as DrawRing slices (one colour per slice), which has no seams.
+  conic(cx, cy, R, G, B, alphaFn){
+    const cg = g.createConicGradient(0, cx, cy);
+    for (let i = 0; i <= 36; i++){ const th = i / 36 * TAU; cg.addColorStop(i / 36, `rgba(${R},${G},${B},${cl(alphaFn(th))})`); }
+    return cg;
+  }
+  // Flat disk band: circles drawn in a space squashed by TILT so it becomes a perspective ellipse.
+  band(cx, cy, rs, al, fl, back){
+    g.save(); g.translate(cx, cy); g.scale(1, TILT);
+    for (let j = 0; j < 13; j++){
+      const k = 1.40 + j * 0.1, [R, G, B] = diskRGB(k);
+      const base = (0.15 - j * 0.0095) * (back ? 0.75 : 1);
+      g.lineWidth = rs * 0.16;
+      g.strokeStyle = this.conic(0, 0, R, G, B, th => base * (1 + 0.45 * Math.cos(th)) * al * (1 + fl));
+      g.beginPath(); g.arc(0, 0, k * rs, back ? Math.PI : 0, back ? TAU : Math.PI); g.stroke();
+    }
+    g.restore();
+  }
+  parts(t, cx, cy, rs, al, fl, back){
+    for (const p of this.p){
+      const a = p.a + p.w * t, s = Math.sin(a);
+      if (back ? s >= 0 : s < 0) continue;
+      const x = cx + Math.cos(a) * p.k * rs, y = cy + s * p.k * rs * TILT;
+      const [R, G, B] = diskRGB(p.k), dop = 1 + 0.45 * Math.cos(a), sz = p.sz * rs / 90;
+      g.fillStyle = `rgba(${R},${G},${B},${cl(al * p.b * 0.8 * dop * (1 + fl))})`;
+      g.fillRect(x - sz, y - sz * 0.5, sz * 2, sz);
+    }
+  }
+  // Bent image of the far side of the disk: a luminous arch over the shadow, plus a faint
+  // secondary arch underneath. raylib: DrawRing(center, inner, outer, startDeg, endDeg, segs, color) per segment.
+  // Bent image of the far side of the disk. One annulus (1.05 rs to 1.75 rs):
+  // brightness = angular profile (strong over the top, faint thin band underneath) x radial falloff.
+  // Canvas: conic-gradient fill masked by a radial gradient on an offscreen layer.
+  // raylib: one rlgl triangle strip (rlBegin(RL_TRIANGLES)) with a colour per vertex, see the guide.
+  lensArcs(cx, cy, rs, al, fl){
+    const L = this.layer || (this.layer = document.createElement('canvas'));
+    const R1 = rs * 1.75, S = Math.ceil(R1 * 2 + 4);
+    if (L.width !== S){ L.width = S; L.height = S; }
+    const lg = L.getContext('2d'), c = S / 2;
+    lg.clearRect(0, 0, S, S); lg.globalCompositeOperation = 'source-over';
+    const cg = lg.createConicGradient(0, c, c);
+    for (let i = 0; i <= 72; i++){
+      const th = i / 72 * TAU, s = Math.sin(th), dop = 1 + 0.4 * Math.cos(th);
+      const a = s < 0 ? 0.92 * Math.pow(-s, 1.15) * dop : 0.26 * Math.pow(s, 2) * dop;
+      const [R, G, B] = diskRGB(1.75 + 0.75 * (1 - Math.abs(s)));
+      cg.addColorStop(i / 72, `rgba(${R},${G},${B},${cl(a * al * (1 + fl))})`);
+    }
+    lg.fillStyle = cg; lg.beginPath(); lg.arc(c, c, R1, 0, TAU); lg.arc(c, c, rs * 1.04, 0, TAU, true); lg.fill();
+    lg.globalCompositeOperation = 'destination-in';
+    const rg = lg.createRadialGradient(c, c, rs * 1.04, c, c, R1);
+    rg.addColorStop(0, 'rgba(0,0,0,0.3)'); rg.addColorStop(0.05, 'rgba(0,0,0,1)'); rg.addColorStop(0.17, 'rgba(0,0,0,0.85)');
+    rg.addColorStop(0.3, 'rgba(0,0,0,0.32)'); rg.addColorStop(0.55, 'rgba(0,0,0,0.07)'); rg.addColorStop(1, 'rgba(0,0,0,0)');
+    lg.fillStyle = rg; lg.fillRect(0, 0, S, S);
+    g.drawImage(L, cx - c, cy - c);
+  }
+  draw(t, cx, cy, rs, al = 1, o = {}){
+    if (al <= 0) return;
+    const fl = o.flare || 0;
+    g.save();
+    let gr = g.createRadialGradient(cx, cy, rs * 0.9, cx, cy, rs * 3.4);
+    gr.addColorStop(0, `rgba(232,145,58,${0.15 * al * (1 + fl)})`);
+    gr.addColorStop(0.35, `rgba(232,145,58,${0.05 * al * (1 + fl)})`);
+    gr.addColorStop(1, 'rgba(232,145,58,0)');
+    g.fillStyle = gr; g.fillRect(cx - rs * 3.4, cy - rs * 3.4, rs * 6.8, rs * 6.8);
+    this.band(cx, cy, rs, al, fl, true);
+    this.parts(t, cx, cy, rs, al, fl, true);
+    this.lensArcs(cx, cy, rs, al, fl);
+    g.globalAlpha = al; g.fillStyle = '#000'; circle(cx, cy, rs); g.fill(); g.globalAlpha = 1;
+    const f = 0.92 + 0.08 * Math.sin(t * 2.1);
+    g.lineWidth = rs * 0.045; g.strokeStyle = `rgba(243,176,98,${0.38 * al * f})`; circle(cx, cy, rs * 1.05); g.stroke();
+    g.lineWidth = Math.max(1, rs * 0.016); g.strokeStyle = `rgba(255,226,176,${0.85 * al * f})`; circle(cx, cy, rs * 1.016); g.stroke();
+    this.band(cx, cy, rs, al, fl, false);
+    this.parts(t, cx, cy, rs, al, fl, false);
+    g.restore();
+  }
+}
+
+// Subtle gravity pulse: faint expanding ring + slight radial star displacement + telemetry line.
+function gravityPulse(t, cx, cy, rs, every, first){
+  if (t < first) return null;
+  const q = (t - first) % every, D = 3.2;
+  if (q > D) return null;
+  const p = q / D;
+  return {x:cx, y:cy, r:rs * 1.6 + p * rs * 9, amp:3 * (1 - p), p};
+}
+function drawPulseRing(pl){
+  if (!pl) return;
+  g.save(); g.strokeStyle = `rgba(255,226,176,${0.07 * (1 - pl.p)})`; g.lineWidth = 2; circle(pl.x, pl.y, pl.r); g.stroke(); g.restore();
+  const a = Math.sin(pl.p * Math.PI);
+  tx('GRAVITATIONAL WAVE DETECTED  ·  STRAIN 3.1e-19', W - 40, 40, {f:'mono', s:12, ls:2, c:P.acc, a:a * 0.7, al:'right'});
+}
+
+// ---------------------------------------------------------------------------
+// Reusable component: Nexus-7 station. s = ring radius in px.
+// ---------------------------------------------------------------------------
+function station(t, x, y, s, al = 1, o = {}){
+  if (al <= 0) return;
+  g.save(); g.globalAlpha = al; g.translate(x, y);
+  const lw = Math.max(0.6, s * 0.02);
+  g.fillStyle = '#5f7184'; g.fillRect(-1.95 * s, -0.035 * s, 3.9 * s, 0.07 * s);            // spine
+  for (const sx of [-1, 1]) for (const sy of [-1, 1]){                                       // solar panels
+    const px = sx > 0 ? 1.2 * s : -1.85 * s, py = sy > 0 ? 0.08 * s : -0.40 * s;
+    g.fillStyle = '#1d2b42'; g.fillRect(px, py, 0.65 * s, 0.32 * s);
+    g.strokeStyle = '#58708c'; g.lineWidth = lw; g.strokeRect(px, py, 0.65 * s, 0.32 * s);
+    for (let i = 1; i < 4; i++){ g.beginPath(); g.moveTo(px + i * 0.1625 * s, py); g.lineTo(px + i * 0.1625 * s, py + 0.32 * s); g.stroke(); }
+    g.fillStyle = '#5f7184'; g.fillRect(px + 0.3 * s, sy > 0 ? 0.035 * s : -0.08 * s, 0.05 * s, 0.045 * s);
+  }
+  g.fillStyle = '#8193a6'; g.fillRect(0.32 * s, -0.08 * s, 0.34 * s, 0.16 * s); g.fillRect(-0.66 * s, -0.08 * s, 0.34 * s, 0.16 * s); // modules
+  g.fillStyle = '#93a5b8'; g.fillRect(1.9 * s, -0.075 * s, 0.26 * s, 0.15 * s);              // docking module
+  g.fillStyle = '#2a3340'; g.fillRect(2.13 * s, -0.045 * s, 0.05 * s, 0.09 * s);
+  g.save(); g.rotate(t * 0.22);                                                               // rotating ring
+  g.strokeStyle = '#7d8ea0'; g.lineWidth = 0.035 * s;
+  for (let i = 0; i < 4; i++){ const a = i * Math.PI / 2; g.beginPath(); g.moveTo(Math.cos(a) * 0.2 * s, Math.sin(a) * 0.2 * s); g.lineTo(Math.cos(a) * 0.95 * s, Math.sin(a) * 0.95 * s); g.stroke(); }
+  g.strokeStyle = '#9FB4C8'; g.lineWidth = 0.11 * s; circle(0, 0, s); g.stroke();
+  g.strokeStyle = '#3b4a5a'; g.lineWidth = 0.02 * s; circle(0, 0, s); g.stroke();
+  for (let i = 0; i < 8; i++){
+    g.save(); g.rotate(i * Math.PI / 4 + Math.PI / 8); g.translate(s, 0);
+    g.fillStyle = '#b8c7d6'; g.fillRect(-0.07 * s, -0.11 * s, 0.14 * s, 0.22 * s);
+    g.fillStyle = 'rgba(244,232,210,0.55)'; g.fillRect(-0.02 * s, -0.05 * s, 0.04 * s, 0.1 * s);
+    g.restore();
+  }
+  g.restore();
+  g.fillStyle = '#9FB4C8'; circle(0, 0, 0.2 * s); g.fill();
+  g.fillStyle = '#2a3340'; circle(0, 0, 0.1 * s); g.fill();
+  g.fillStyle = '#c8d4df'; circle(0, 0, 0.05 * s); g.fill();
+  const light = (lx, ly, col, on) => {
+    if (!on) return;
+    const r = Math.max(1.5, 0.045 * s), gr = g.createRadialGradient(lx, ly, 0, lx, ly, r * 4);
+    gr.addColorStop(0, col); gr.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = gr; circle(lx, ly, r * 4); g.fill(); g.fillStyle = col; circle(lx, ly, r); g.fill();
+  };
+  const alarm = o.alarm;
+  light(-1.95 * s, 0, '#E24B4A', alarm ? (t % 0.8) < 0.4 : (t % 1) < 0.12);
+  light(2.18 * s, 0, o.dock || '#5DCAA5', alarm ? (t % 0.8) < 0.4 : 0.6 + 0.4 * Math.sin(t * 3) > 0.25);
+  if (alarm) light(0, -s * 1.06, '#E24B4A', ((t + 0.4) % 0.8) < 0.4);
+  g.restore();
+}
+const portOf = (x, y, s) => [x + 2.18 * s, y];
+
+// ---------------------------------------------------------------------------
+// Reusable component: Wraith's shuttle (about 26 px long at scale 1, nose points +X)
+// ---------------------------------------------------------------------------
+function shuttle(t, x, y, ang, s, al = 1, flame = 1){
+  if (al <= 0) return;
+  g.save(); g.globalAlpha = al; g.translate(x, y); g.rotate(ang); g.scale(s, s);
+  if (flame > 0){
+    const n = 0.75 + 0.25 * hash(Math.floor(t * 30)), L = (10 + 8 * n) * flame;
+    g.fillStyle = 'rgba(133,183,235,0.85)'; g.beginPath(); g.moveTo(-11, -3.2); g.lineTo(-11 - L, 0); g.lineTo(-11, 3.2); g.fill();
+    g.fillStyle = 'rgba(230,241,251,0.95)'; g.beginPath(); g.moveTo(-11, -1.6); g.lineTo(-11 - L * 0.55, 0); g.lineTo(-11, 1.6); g.fill();
+  }
+  g.fillStyle = '#9fb0c0';
+  g.beginPath(); g.moveTo(-2, -4.6); g.lineTo(-8, -9); g.lineTo(-10.5, -9); g.lineTo(-8, -4.6); g.fill();
+  g.beginPath(); g.moveTo(-2, 4.6); g.lineTo(-8, 9); g.lineTo(-10.5, 9); g.lineTo(-8, 4.6); g.fill();
+  g.fillStyle = '#D6DEE6';
+  g.beginPath(); g.moveTo(13, 0); g.lineTo(5, -4.2); g.lineTo(-7, -5); g.lineTo(-11, -3); g.lineTo(-11, 3); g.lineTo(-7, 5); g.lineTo(5, 4.2); g.closePath(); g.fill();
+  g.fillStyle = '#1d3a4a';
+  g.beginPath(); g.moveTo(10, 0); g.lineTo(6, -2.2); g.lineTo(4, -1.6); g.lineTo(4, 1.6); g.lineTo(6, 2.2); g.closePath(); g.fill();
+  g.fillStyle = P.acc; g.fillRect(-6, -0.6, 6, 1.2);
+  g.restore();
+}
+// Fading engine trail from a list of past positions (oldest first).
+function trail(pts, al, w = 2){
+  g.save(); g.lineWidth = w; g.lineCap = 'round';
+  for (let i = 1; i < pts.length; i++){
+    g.strokeStyle = `rgba(133,183,235,${(i / pts.length) * 0.75 * al})`;
+    g.beginPath(); g.moveTo(pts[i - 1][0], pts[i - 1][1]); g.lineTo(pts[i][0], pts[i][1]); g.stroke();
+  }
+  g.restore();
+}
+const bez = (p0, p1, p2, k) => [lerp(lerp(p0[0], p1[0], k), lerp(p1[0], p2[0], k), k), lerp(lerp(p0[1], p1[1], k), lerp(p1[1], p2[1], k), k)];
+
+// ---------------------------------------------------------------------------
+// Reusable component: planets
+// ---------------------------------------------------------------------------
+const EARTH_BLOBS = (() => { const r = rng(42), a = []; for (let i = 0; i < 14; i++) a.push({u:r() * 2, v:r() * 1.6 - 0.8, rx:0.12 + r() * 0.22, ry:0.07 + r() * 0.14, rot:r() * 3, cloud:i > 8}); return a; })();
+function earth(t, x, y, r, al = 1){
+  if (al <= 0) return;
+  g.save(); g.globalAlpha = al;
+  let gr = g.createRadialGradient(x, y, r * 0.95, x, y, r * 1.35);
+  gr.addColorStop(0, 'rgba(100,160,230,0.28)'); gr.addColorStop(1, 'rgba(100,160,230,0)');
+  g.fillStyle = gr; circle(x, y, r * 1.35); g.fill();
+  g.save(); circle(x, y, r); g.clip();
+  gr = g.createRadialGradient(x - r * 0.45, y - r * 0.4, r * 0.1, x - r * 0.2, y - r * 0.2, r * 1.4);
+  gr.addColorStop(0, '#4f93d6'); gr.addColorStop(0.5, '#123a6e'); gr.addColorStop(1, '#06142a');
+  g.fillStyle = gr; g.fillRect(x - r, y - r, r * 2, r * 2);
+  for (const b of EARTH_BLOBS){
+    const u = (((b.u - t * (b.cloud ? 0.014 : 0.008)) % 2) + 2) % 2 - 1;
+    g.fillStyle = b.cloud ? 'rgba(235,242,250,0.32)' : 'rgba(64,118,82,0.6)';
+    g.beginPath(); g.ellipse(x + u * r * 1.2, y + b.v * r, b.rx * r, b.ry * r, b.rot, 0, TAU); g.fill();
+  }
+  const ux = 0.81, uy = 0.58;                                       // away from the sun (sun is upper left)
+  gr = g.createLinearGradient(x - ux * r * 0.15, y - uy * r * 0.15, x + ux * r * 0.9, y + uy * r * 0.9);
+  gr.addColorStop(0, 'rgba(2,4,10,0)'); gr.addColorStop(0.45, 'rgba(2,4,10,0.85)'); gr.addColorStop(1, 'rgba(2,4,10,0.97)');
+  g.fillStyle = gr; g.fillRect(x - r, y - r, r * 2, r * 2);
+  g.restore();
+  const sa = Math.atan2(-uy, -ux);
+  g.strokeStyle = 'rgba(140,190,240,0.6)'; g.lineWidth = r * 0.03; g.beginPath(); g.arc(x, y, r * 1.005, sa - 1.3, sa + 1.3); g.stroke();
+  g.restore();
+}
+function kharon(t, x, y, r, al = 1){
+  if (al <= 0) return;
+  g.save(); g.globalAlpha = al; circle(x, y, r); g.clip();
+  const cols = ['#4a3f3a', '#5a4c45', '#6b5b50', '#53463f', '#7a685a', '#5e5048', '#463c37'];
+  for (let i = 0; i < 16; i++){
+    const yy = y - r + i * (2 * r / 16);
+    g.fillStyle = cols[i % cols.length];
+    g.beginPath(); g.moveTo(x - r, yy);
+    for (let k = 0; k <= 8; k++) g.lineTo(x - r + k * r / 4, yy + Math.sin(k * 1.3 + i + t * 0.05) * r * 0.02);
+    g.lineTo(x + r, yy + 2 * r / 16 + 2); g.lineTo(x - r, yy + 2 * r / 16 + 2); g.closePath(); g.fill();
+  }
+  const gr = g.createLinearGradient(x - r * 0.4, y - r * 0.4, x + r * 0.9, y + r * 0.7);
+  gr.addColorStop(0, 'rgba(2,4,10,0.1)'); gr.addColorStop(0.55, 'rgba(2,4,10,0.85)'); gr.addColorStop(1, 'rgba(2,4,10,0.97)');
+  g.fillStyle = gr; g.fillRect(x - r, y - r, r * 2, r * 2);
+  g.restore();
+  g.save(); g.globalAlpha = al * 0.35; g.strokeStyle = '#b09a84'; g.lineWidth = 1.2; g.beginPath(); g.arc(x, y, r, Math.PI * 0.95, Math.PI * 1.65); g.stroke(); g.restore();
+}
+
+// ---------------------------------------------------------------------------
+// Reusable component: communication interface
+// ---------------------------------------------------------------------------
+const THEMES = {
+  intercept: {acc:'#9FE1CB', dim:'#5D8A6E', wave:'#5DCAA5', line:'#9FE1CB'},
+  personal:  {acc:'#F4E8D2', dim:'#9c8a6c', wave:'#FAC775', line:'#F4E8D2'},
+  emergency: {acc:'#CFE3F5', dim:'#6b7f93', wave:'#85B7EB', line:'#E6F1FB'},
+  terminated:{acc:'#F09595', dim:'#8a5a5a', wave:'#E24B4A', line:'#D3D1C7'}
+};
+const WHO_COL = {wraith:'#CFE3F5'};
+function speakingAt(lines, t){
+  let s = 0;
+  for (const L of lines){ const e = typeEnd(L.s, L.at, L.cps || 24); s = Math.max(s, Math.min(win(t, L.at - 0.1, L.at + 0.15), 1 - win(t, e + 0.1, e + 0.5))); }
+  return s;
+}
+// o: {x,y,w,h,theme,a,header,right,channel,lines:[{s,at,cps,who}],flat,lost,ecg}
+function comm(t, o){
+  const th = THEMES[o.theme], a = o.a == null ? 1 : o.a;
+  if (a <= 0) return;
+  const {x, y, w, h} = o;
+  g.save(); g.globalAlpha = a;
+  g.fillStyle = 'rgba(5,8,12,0.9)'; g.fillRect(x, y, w, h);
+  g.globalAlpha = a * 0.55; g.strokeStyle = th.dim; g.lineWidth = 1; g.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+  g.globalAlpha = a; g.strokeStyle = th.acc; g.lineWidth = 1.5;
+  for (const [cx, cy, dx, dy] of [[x, y, 1, 1], [x + w, y, -1, 1], [x, y + h, 1, -1], [x + w, y + h, -1, -1]]){
+    g.beginPath(); g.moveTo(cx + dx * 16, cy); g.lineTo(cx, cy); g.lineTo(cx, cy + dy * 16); g.stroke();
+  }
+  g.restore();
+  tx(o.header, x + 26, y + 36, {f:'mono', s:13, ls:3, c:th.dim, a});
+  tx(o.right, x + w - 26, y + 36, {f:'mono', s:13, ls:2, c:th.dim, a, al:'right'});
+  const sp = o.speak != null ? o.speak : speakingAt(o.lines || [], t);
+  const wy = y + 98, wh = 34, x0 = x + 26, x1 = x + w - 26, n = Math.floor((x1 - x0) / 3);
+  g.save(); g.globalAlpha = a * 0.25; g.strokeStyle = th.dim; g.lineWidth = 1; g.beginPath(); g.moveTo(x0, wy); g.lineTo(x1, wy); g.stroke();
+  g.globalAlpha = a; g.strokeStyle = o.waveCol || th.wave; g.lineWidth = 1.6; g.beginPath();
+  const fr = Math.floor(t * 20);
+  for (let i = 0; i <= n; i++){
+    const xx = x0 + i * 3, env = Math.sin(Math.PI * i / n);
+    let v;
+    if (o.flat >= 1) v = (hash(i + fr * 977) - .5) * 0.03;
+    else if (o.ecg != null){                                  // heartbeat trace that fades to a flat line
+      const ph = ((xx - x0) / 220 - t * 1.2) % 1, q = ph < 0 ? ph + 1 : ph;
+      v = (q > 0.48 && q < 0.5 ? -0.9 : q > 0.5 && q < 0.53 ? 0.6 : 0) * o.ecg + (hash(i + fr * 977) - .5) * 0.04;
+    } else {
+      const A = 0.06 + 0.94 * sp;
+      v = A * env * (0.55 * Math.sin(xx * 0.045 + t * 9) + 0.3 * Math.sin(xx * 0.11 - t * 13) + 0.35 * (hash(i + fr * 977) - .5) * (0.3 + sp));
+      if (o.flat) v *= 1 - o.flat;
+    }
+    const yy = wy + v * wh;
+    i ? g.lineTo(xx, yy) : g.moveTo(xx, yy);
+  }
+  g.stroke(); g.restore();
+  tx(o.channel, x0, y + 156, {f:'mono', s:11, ls:3, c:th.dim, a});
+  if (o.lost > 0){
+    g.save(); g.globalAlpha = a * o.lost; g.fillStyle = 'rgba(5,8,12,1)'; g.fillRect(x + w / 2 - 130, wy - 20, 260, 40); g.restore();
+    tx('SIGNAL LOST', x + w / 2, wy + 8, {f:'mono', s:22, ls:8, c:P.danger, a:a * o.lost, al:'center'});
+  }
+  let ly = y + 206;
+  for (const L of (o.lines || [])){
+    const s = typed(L.s, t, L.at, L.cps || 24);
+    if (s) tx(s, x0, ly, {f:'ital', s:o.size || 26, c:(L.who && WHO_COL[L.who]) || th.line, a});
+    if (t >= L.at) ly += o.gap || 44;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Images (filled in by build_preview.py; preview works without them)
+// ---------------------------------------------------------------------------
+const IMG_SRC = {cells:'__CELLS__', idle:'__IDLE__', d1:'__D1__', d2:'__D2__'};
+const IMG = {};
+const imgReady = Promise.all(Object.entries(IMG_SRC).map(([k, src]) => new Promise(res => {
+  if (src.startsWith('__')) return res();
+  const im = new Image(); im.onload = () => { IMG[k] = im; res(); }; im.onerror = () => res(); im.src = src;
+})));
+const PLAYER_AT = [324, 324];   // player position in the representative Cells frame (1280x720)
+// Representative gameplay frame. In the real game this is the live, already-rendered gameplay frame.
+function gameplayFrame(sprite){
+  if (IMG.cells) g.drawImage(IMG.cells, 0, 0, W, H);
+  else {
+    g.fillStyle = '#151a21'; g.fillRect(0, 0, W, H);
+    g.strokeStyle = '#1d242e'; for (let x = 0; x <= W; x += 72){ g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke(); }
+    for (let y = 0; y <= H; y += 72){ g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke(); }
+  }
+  const im = IMG[sprite || 'idle'];
+  if (im){ g.save(); g.imageSmoothingEnabled = false; g.translate(PLAYER_AT[0], PLAYER_AT[1]); g.rotate(-Math.PI / 2); g.drawImage(im, -30, -30, 60, 60); g.restore(); }
+  else { g.fillStyle = '#1d9e75'; circle(PLAYER_AT[0], PLAYER_AT[1], 16); g.fill(); }
+}
+function frameTag(a){ tx('REPRESENTATIVE GAMEPLAY FRAME  ·  existing Cells room artwork  ·  preview only', W / 2, 706, {f:'mono', s:11, ls:1, c:P.dim, a:a == null ? 0.9 : a, al:'center'}); }
+
+// ---------------------------------------------------------------------------
+// Shared scene objects and layout
+// ---------------------------------------------------------------------------
+const SF = new Starfield(7), BH = new BlackHole(11);
+const MENU_BH = {x:880, y:330, rs:88};
+const MENU_ST = {x:1085, y:520, s:30};
+const PARK = [1012, 566];                    // where Wraith's shuttle waits beside Nexus-7 on the menu
+let HITS = [];                               // clickable regions registered while drawing
+const UI = {menuSel:0, pauseSel:0, resSel:0, intelHover:false, anim:{}};
+function uiAnim(key, target){ const v = UI.anim[key] == null ? target : UI.anim[key]; UI.anim[key] = v; UI.anim[key + '_t'] = target; return v; }
+
+function menuBackdrop(t, o = {}){
+  g.fillStyle = P.bg; g.fillRect(0, 0, W, H);
+  const pl = o.noPulse ? null : gravityPulse(t, MENU_BH.x, MENU_BH.y, MENU_BH.rs, 20, 8);
+  SF.draw(t, {lens:{x:MENU_BH.x, y:MENU_BH.y, r:MENU_BH.rs}, pulse:pl});
+  kharon(t, 1192, 104, 40, 0.5);
+  BH.draw(t, MENU_BH.x, MENU_BH.y, MENU_BH.rs);
+  drawPulseRing(pl);
+  station(t, MENU_ST.x, MENU_ST.y, MENU_ST.s);
+  if (!o.noShuttle) shuttle(t, PARK[0], PARK[1] + Math.sin(t * 0.8) * 2, -0.15, 0.55, 1, 0.25);
+}
+
+// ---------------------------------------------------------------------------
+// SCENE: Opening cinematic (42 s)
+// ---------------------------------------------------------------------------
+const OPEN = {
+  s1:[{s:'2187.', at:1.1, cps:6, y:318, st:{f:'sans', s:46, w:300, ls:8}},
+      {s:'Humanity was running out of time.', at:2.3, cps:26, y:368, st:{f:'ital', s:28}}],
+  s2:[{s:'Beyond the solar system, we searched for', at:7.2, cps:32, y:560},
+      {s:'a way to overcome the limits of distance.', at:8.6, cps:32, y:600}],
+  s3:[{s:'Forty-one experiments failed.', at:13.0, cps:26, y:580},
+      {s:'The forty-second changed everything.', at:15.0, cps:26, y:620}],
+  s4:[{s:'Experiment 42 is stable.', at:19.0, cps:22},
+      {s:"They're going to erase everything.", at:20.8, cps:22},
+      {s:"Don't let them bury the future.", at:22.9, cps:22}],
+  s5:[{s:'Dad, you said this would be your last mission.', at:27.0, cps:22},
+      {s:"Promise you'll come home?", at:30.0, cps:20},
+      {s:'I promise.', at:32.8, cps:14, who:'wraith'}],
+};
+function captions(list, t, x, end, fo, def){
+  for (const L of list){
+    const a = 1 - win(t, end - fo, end);
+    tx(typed(L.s, t, L.at, L.cps), L.x || x, L.y, {...(def || {f:'ital', s:28, c:P.title}), ...(L.st || {}), a});
+  }
+}
+function drawOpening(t){
+  g.fillStyle = P.bg; g.fillRect(0, 0, W, H);
+  // Scenes 1-3 and 6 share one continuous space: stars pan sideways during the transitions.
+  const off = 620 * ease(win(t, 4.9, 6.6)) + 380 * ease(win(t, 36.2, 37.6));
+  const bhA = (t < 26 ? win(t, 6.0, 8.8) : 1);
+  const push = lerp(82, 96, ease(win(t, 6, 17.5)));
+  let bhX = 820, bhY = 340, rs = push;
+  if (t >= 26){ const k = ease(win(t, 36.4, 41.8)); bhX = lerp(820, MENU_BH.x, k); bhY = lerp(340, MENU_BH.y, k); rs = lerp(96, MENU_BH.rs, k); }
+  const spaceA = t < 17.6 ? 1 : t < 36.4 ? 1 - win(t, 17.6, 18.4) : win(t, 36.4, 37.4);
+  if (spaceA > 0){
+    g.save(); g.globalAlpha = 1;
+    SF.draw(t, {a:cl(t / 2.2) * (t < 17.6 ? 1 : 0.3 + 0.7 * spaceA), off, lens:bhA > 0.05 && spaceA > 0.05 ? {x:bhX, y:bhY, r:rs * bhA} : null});
+    g.restore();
+  } else SF.draw(t, {a:0.25, off});
+  // Scene 1: Earth
+  if (t < 7){
+    const ex = 830 - t * 4 - 520 * easeIn(win(t, 4.9, 6.6));
+    earth(t, ex, 390, 175, win(t, 0.8, 3.0) * (1 - win(t, 5.4, 6.6)));
+    captions(OPEN.s1, t, 150, 5.4, 0.5);
+  }
+  // Scenes 2-3: Acheron, Kharon-IV, Nexus-7
+  if (t > 5.5 && spaceA > 0){
+    const ka = t >= 36 ? 0.5 * win(t, 37, 41.5) : win(t, 11.6, 13.2) * (1 - win(t, 17, 17.6));
+    if (t < 36) kharon(t, 640, 140, 60, ka * 0.85);
+    else kharon(t, 1192, 104, 40, ka);
+    BH.draw(t, bhX, bhY, rs, bhA * spaceA);
+    if (t < 26){
+      const sa = win(t, 11.8, 13.5) * spaceA;
+      station(t, 1030 + (1 - easeOut(win(t, 11.8, 15))) * 30, 520, 34, sa);
+    }
+  }
+  if (t > 6 && t < 12) captions(OPEN.s2, t, 120, 11.6, 0.5);
+  if (t > 11.5 && t < 17.7){
+    captions(OPEN.s3, t, 120, 17.4, 0.5);
+    const a = win(t, 11.8, 12.6) * (1 - win(t, 17.0, 17.5));
+    tx('PROJECT CHRONOS', 80, 92, {f:'mono', s:14, ls:5, c:P.acc, a});
+    tx('NEXUS-7 RESEARCH STATION  ·  ACHERON SYSTEM', 80, 116, {f:'mono', s:12, ls:3, c:P.muted, a});
+    const n = Math.min(41, Math.floor(1 + Math.max(0, t - 12.4) / 2.2 * 40));
+    if (t < 15.4) tx(`EXPERIMENT ${pad(n, 3)}   STATUS  FAILED`, 80, 150, {f:'mono', s:14, ls:2, c:P.danger, a});
+    else tx('EXPERIMENT 042   STATUS  STABLE', 80, 150, {f:'mono', s:14, ls:2, c:P.ok, a:a * (0.75 + 0.25 * Math.sin(t * 8))});
+    g.save(); g.globalAlpha = a * 0.7;
+    for (let i = 0; i < 42; i++){
+      const shown = i < n || t >= 15.4;
+      g.fillStyle = i === 41 ? (t >= 15.4 ? P.ok : '#1f2a36') : shown ? 'rgba(226,75,74,0.75)' : '#1f2a36';
+      g.fillRect(80 + i * 9, 166, 6, 10);
+    }
+    g.restore();
+  }
+  // Scene 4: intercepted transmission
+  if (t > 17.4 && t < 26.4){
+    const a = win(t, 17.8, 18.6) * (1 - win(t, 25.6, 26.3));
+    const lost = win(t, 24.9, 25.2);
+    comm(t, {x:230, y:170, w:820, h:380, theme:'intercept', a,
+      header:'INTERCEPTED TRANSMISSION  ·  ORIGIN NEXUS-7',
+      right:`RELAY ${(7.42 + Math.sin(t * 3) * 0.004).toFixed(3)} GHz  ·  SIGNAL ${Math.round(23 + Math.sin(t * 5) * 3)}%`,
+      channel:'SOURCE  ·  PROJECT CHRONOS RESEARCH TEAM', lines:OPEN.s4, flat:lost, lost});
+    interfere(Math.max(0.35 * (1 - win(t, 18.0, 18.9)) * win(t, 17.6, 17.9), 0.55 * win(t, 24.4, 24.9) * (1 - win(t, 25.4, 26))), t);
+  }
+  // Scene 5: the promise
+  if (t > 25.8 && t < 36.8){
+    const a = win(t, 26.0, 26.8) * (1 - win(t, 35.9, 36.5));
+    const reply = t > 32.4;
+    comm(t, {x:230, y:150, w:820, h:380, theme:'personal', a,
+      header:'PERSONAL MESSAGE  ·  RECORDED ON EARTH', right:'FOR: WRAITH',
+      channel:reply ? 'WRAITH  ·  REPLY' : 'EARTH  ·  HOME', waveCol:reply ? '#85B7EB' : null, lines:OPEN.s5});
+    const ta = win(t, 34.0, 34.8) * (1 - win(t, 35.9, 36.5));
+    tx('ACHERON PROXIMITY   ·   1 LOCAL HOUR = 70 EARTH YEARS', W / 2, 584, {f:'mono', s:15, ls:3, c:P.acc, a:ta, al:'center'});
+    tx('Every hour near Nexus-7 costs seventy years at home.', W / 2, 620, {f:'ital', s:22, c:P.muted, a:win(t, 34.6, 35.3) * (1 - win(t, 35.9, 36.5)), al:'center'});
+  }
+  // Scene 6: Wraith
+  if (t > 36.2){
+    const st = MENU_ST, k = win(t, 36.6, 41.6);
+    station(t, lerp(1100, st.x, ease(k)), st.y, st.s, win(t, 36.4, 37.4));
+    const p0 = [300, 760], p1 = [620, 520], p2 = PARK, pts = [];
+    for (let i = 30; i >= 0; i--){ const kk = easeOut(win(t - i * 0.04, 36.8, 41.8)); pts.push(bez(p0, p1, p2, kk)); }
+    const kk = easeOut(win(t, 36.8, 41.8)), pos = bez(p0, p1, p2, kk), nx = bez(p0, p1, p2, Math.min(1, kk + 0.01));
+    const ang = kk > 0.99 ? -0.15 : Math.atan2(nx[1] - pos[1], nx[0] - pos[0]);
+    trail(pts, win(t, 36.8, 37.4) * (1 - win(t, 41, 42)));
+    shuttle(t, pos[0], pos[1], ang, lerp(1.4, 0.55, kk), win(t, 36.6, 37.2), lerp(1, 0.25, kk));
+    const ca = 1 - win(t, 40.8, 41.5);
+    tx(typed('One operative. One mission.', t, 37.6, 24), 120, 300, {f:'ital', s:30, c:P.title, a:ca});
+    tx(typed('Codename: Wraith.', t, 39.0, 16), 120, 350, {f:'sans', s:34, w:300, ls:6, c:P.title, a:ca});
+  }
+  if (t > 1 && t < 41) tx('ESC / SPACE   skip prologue', W - 36, H - 28, {f:'mono', s:12, ls:2, c:P.dim, a:0.6 * win(t, 1, 2), al:'right'});
+}
+
+// ---------------------------------------------------------------------------
+// SCENE: Main menu (loops)
+// ---------------------------------------------------------------------------
+const MENU_ITEMS = ['Enter Nexus-7', 'Mission Intelligence', 'Replay Transmission', 'Abort Mission'];
+function drawMenuUI(t, a, introStart = 0){
+  if (a <= 0) return;
+  const k = tt => a * win(t, introStart + tt, introStart + tt + 0.8);
+  tx('ACHERON SYSTEM / 2187', 120, 196, {f:'mono', s:14, ls:5, c:P.muted, a:k(0)});
+  tx("HUNTER'S ASSASSIN", 117, 264, {f:'sans', s:56, w:300, ls:6, c:P.title, a:k(0.15)});
+  tx('PROTOCOL ZERO', 120, 306, {f:'sans', s:20, ls:11, c:P.acc, a:k(0.3)});
+  tx('For you, minutes.', 120, 362, {f:'ital', s:23, c:P.muted, a:k(0.5)});
+  tx('For them, years.', 120, 394, {f:'ital', s:23, c:P.muted, a:k(0.65)});
+  MENU_ITEMS.forEach((s, i) => {
+    const ia = k(0.8 + i * 0.12), sel = UI.menuSel === i, h = uiAnim('m' + i, sel ? 1 : 0);
+    const x = 120 - 16 * (1 - win(t, introStart + 0.8 + i * 0.12, introStart + 1.6 + i * 0.12)) + 12 * h, y = 476 + i * 46;
+    if (sel && (t % 1.05) < 0.8) tx('›', x - 24, y, {f:'sans', s:24, c:P.acc, a:ia});
+    tx(s, x, y, {f:'sans', s:23, w:sel ? 400 : 300, ls:1, c:sel ? P.title : P.muted, a:ia * (0.75 + 0.25 * h)});
+    HITS.push({x:96, y:y - 30, w:380, h:42, hover:() => UI.menuSel = i, click:() => menuAction(i)});
+  });
+  const ta = k(1.4), dot = (t % 1.6) < 1.1;
+  g.save(); g.globalAlpha = ta * (dot ? 1 : 0.25); g.fillStyle = P.ok; circle(126, 653, 4); g.fill(); g.restore();
+  tx('DOCKING AUTHORIZATION AVAILABLE', 140, 658, {f:'mono', s:13, ls:3, c:P.ok, a:ta});
+  tx('NEXUS-7 / ONLINE', 140, 682, {f:'mono', s:13, ls:3, c:P.dim, a:ta});
+  tx('↑ ↓  SELECT     ENTER  CONFIRM', W - 40, 682, {f:'mono', s:12, ls:2, c:P.dim, a:ta * 0.8, al:'right'});
+}
+let abortAt = -1;
+function drawMenu(t){
+  menuBackdrop(t);
+  drawMenuUI(t, 1, 0);
+  if (abortAt >= 0){
+    const e = now() - abortAt, a = Math.min(win(e, 0, 0.4), 1 - win(e, 2.2, 2.6));
+    overlay('#000', 0.75 * a);
+    tx('ABORT MISSION', W / 2, 340, {f:'sans', s:34, w:300, ls:8, c:P.title, a, al:'center'});
+    tx('The game would close here.  Returning to the menu in the preview.', W / 2, 382, {f:'mono', s:13, ls:1, c:P.muted, a, al:'center'});
+    if (e > 2.6) abortAt = -1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SCENE: Mission Intelligence
+// ---------------------------------------------------------------------------
+function section(title, x, y, a){
+  tx(title, x, y, {f:'mono', s:13, ls:4, c:P.acc, a});
+  g.save(); g.globalAlpha = a * 0.5; g.fillStyle = P.dim; g.fillRect(x, y + 12, 480, 1); g.restore();
+}
+function keycap(k, x, y, a){
+  const w = Math.max(30, tw(k, {f:'mono', s:12}) + 16);
+  g.save(); g.globalAlpha = a; g.strokeStyle = '#3a4a5c'; g.lineWidth = 1; g.strokeRect(x + 0.5, y - 17.5, w, 24); g.restore();
+  tx(k, x + w / 2 + 0.5, y, {f:'mono', s:12, c:P.title, a, al:'center'});
+  return w;
+}
+function drawIntel(t){
+  menuBackdrop(t, {noPulse:true});
+  overlay('#04050A', 0.9);
+  const a = win(t, 0, 0.6);
+  tx('MISSION INTELLIGENCE', 120, 112, {f:'sans', s:38, w:300, ls:6, c:P.title, a});
+  tx('NEXUS-7  ·  BRIEFING FILE  ·  OPERATIVE WRAITH', 122, 142, {f:'mono', s:12, ls:3, c:P.dim, a});
+  const L = 120, R = 680;
+  section('OBJECTIVES', L, 200, a);
+  ['Escape the detention cells', 'Recover the authorization fragments', 'Retrieve Experiment 42 at the Control terminal', 'Reach the extraction airlock']
+    .forEach((s, i) => { tx(pad(i + 1, 2), L, 244 + i * 32, {f:'mono', s:13, c:P.acc, a}); tx(s, L + 36, 244 + i * 32, {f:'sans', s:18, c:P.title, a}); });
+  section('CONTROLS', R, 200, a);
+  [['W A S D', 'Movement'], ['SPACE', 'Knife attack'], ['E', 'Interact'], ['Q', 'Invisibility'], ['L-SHIFT', 'Speed boost'], ['M', 'Minimap'], ['ESC', 'Pause / close terminal']]
+    .forEach(([k, d], i) => { keycap(k, R, 244 + i * 31, a); tx(d, R + 110, 244 + i * 31, {f:'sans', s:17, c:P.muted, a}); });
+  section('TIME DILATION', L, 400, a);
+  tx('1 LOCAL HOUR  =  70 EARTH YEARS', L, 440, {f:'mono', s:15, ls:2, c:P.title, a});
+  ['About 7.1 Earth days pass for every second you spend inside.', 'A full four-minute mission costs about 4 years and 243 days.', 'Both clocks stop whenever the mission is suspended.']
+    .forEach((s, i) => tx(s, L, 474 + i * 28, {f:'sans', s:16, c:P.muted, a}));
+  section('EXTRACTION REQUIREMENTS', R, 490, a);
+  ['Override the security lockdown at the Control terminal', 'Transfer Experiment 42 into your suit', 'Reach the extraction airlock before the countdown ends', 'Incorrect authorization attempts cost 15 seconds']
+    .forEach((s, i) => tx(s, R, 530 + i * 28, {f:'sans', s:16, c:i === 3 ? P.amber : P.muted, a}));
+  const hov = uiAnim('intel', UI.intelHover ? 1 : 0);
+  tx('‹  RETURN TO COMMAND', 120 + 6 * hov, 680, {f:'mono', s:14, ls:3, c:UI.intelHover ? P.title : P.muted, a});
+  tx('ESC', 360 + 6 * hov, 680, {f:'mono', s:12, ls:2, c:P.dim, a});
+  HITS.push({x:110, y:656, w:300, h:36, hover:() => UI.intelHover = true, click:() => go('menu')});
+}
+
+// ---------------------------------------------------------------------------
+// HUD (dual clock) and gameplay simulation
+// ---------------------------------------------------------------------------
+const HUD_CLOCK = {x:W / 2 - 190, y:14, w:380, h:66};
+const HS = {};
+function resetHS(){
+  Object.assign(HS, {elapsed:0, pen:0, alarm:false, flashAt:-99, health:3, cards:1, frags:1, lock:true,
+    cloakCh:2, boostCh:3, cloakUntil:-1, guards:1, logs:1});
+}
+resetHS();
+const remaining = s => Math.max(0, MISSION - s.elapsed - s.pen);
+function clockColor(rem){ return rem <= 30 ? P.danger : rem <= 60 ? P.amber : '#FFFFFF'; }
+function drawClockBlock(st, a = 1, panelA = 1){
+  const r = remaining(st), cx1 = W / 2 - 95, cx2 = W / 2 + 95;
+  g.save(); g.globalAlpha = a * panelA;
+  g.fillStyle = 'rgba(13,19,25,0.92)'; g.fillRect(HUD_CLOCK.x, HUD_CLOCK.y, HUD_CLOCK.w, HUD_CLOCK.h);
+  g.strokeStyle = 'rgba(143,163,184,0.25)'; g.strokeRect(HUD_CLOCK.x + 0.5, HUD_CLOCK.y + 0.5, HUD_CLOCK.w - 1, HUD_CLOCK.h - 1);
+  g.fillStyle = 'rgba(143,163,184,0.25)'; g.fillRect(W / 2, HUD_CLOCK.y + 12, 1, HUD_CLOCK.h - 24);
+  g.restore();
+  const flash = st.flashAt > 0 ? 1 - win(now() - st.flashAt, 0, 0.8) : 0;
+  tx('EXTRACTION WINDOW', cx1, 34, {f:'mono', s:11, ls:2, c:P.dim, a, al:'center'});
+  tx(mmss(r), cx1, 68, {f:'mono', s:30, c:flash > 0 ? P.danger : clockColor(r), a, al:'center'});
+  tx('EARTH TIME', cx2, 34, {f:'mono', s:11, ls:2, c:P.dim, a, al:'center'});
+  tx(earthStr(st.elapsed), cx2, 66, {f:'mono', s:24, c:P.cool, a, al:'center'});
+  if (flash > 0) tx('−15 s', cx1, 102, {f:'mono', s:16, c:P.danger, a:a * flash, al:'center'});
+}
+function drawHUD(st, a = 1, o = {}){
+  if (a <= 0) return;
+  if (!o.noClock) drawClockBlock(st, a);
+  // Security alarm (moved below the dual clock)
+  if (st.alarm){
+    const x = W / 2 - 145, y = 92, pulse = 0.6 + 0.4 * Math.sin(now() * 3);
+    g.save(); g.globalAlpha = a; g.fillStyle = 'rgba(13,19,25,0.92)'; g.fillRect(x, y, 290, 62);
+    g.strokeStyle = `rgba(226,75,74,${0.4 + 0.4 * pulse})`; g.strokeRect(x + 0.5, y + 0.5, 289, 61); g.restore();
+    tx('SECURITY ALERT', x + 16, y + 26, {f:'mono', s:14, ls:3, c:P.danger, a});
+    tx('Reinforcement in 12s', x + 16, y + 48, {f:'sans', s:15, c:P.muted, a});
+  }
+  // Status panel (bottom left)
+  const px = 16, py = H - 168;
+  g.save(); g.globalAlpha = a; g.fillStyle = 'rgba(13,19,25,0.92)'; g.fillRect(px, py, 300, 152); g.restore();
+  const lab = (s, y) => tx(s, px + 16, y, {f:'mono', s:11, ls:2, c:P.dim, a});
+  lab('WRAITH', py + 30);
+  for (let i = 0; i < 3; i++){ g.save(); g.globalAlpha = a; g.fillStyle = i < st.health ? (st.health === 1 ? P.danger : P.ok) : '#2a3340'; g.fillRect(px + 116 + i * 54, py + 21, 48, 9); g.restore(); }
+  lab('ACCESS', py + 64);
+  ['A', 'B'].forEach((c, i) => {
+    const has = i < st.cards, x = px + 116 + i * 44, y = py + 48;
+    g.save(); g.globalAlpha = a; if (has){ g.fillStyle = P.acc; g.fillRect(x, y, 34, 22); } else { g.strokeStyle = '#3a4a5c'; g.strokeRect(x + 0.5, y + 0.5, 33, 21); } g.restore();
+    tx(c, x + 17, y + 16, {f:'mono', s:13, w:700, c:has ? '#1b1206' : P.dim, a, al:'center'});
+  });
+  lab('FRAGMENTS', py + 98);
+  for (let i = 0; i < 2; i++){
+    const x = px + 126 + i * 30, y = py + 93, has = i < st.frags;
+    g.save(); g.globalAlpha = a; g.beginPath(); g.moveTo(x, y - 9); g.lineTo(x + 8, y); g.lineTo(x, y + 9); g.lineTo(x - 8, y); g.closePath();
+    if (has){ g.fillStyle = P.term; g.fill(); } else { g.strokeStyle = '#3a4a5c'; g.stroke(); } g.restore();
+  }
+  tx(st.frags + ' / 2', px + 190, py + 98, {f:'mono', s:13, c:P.muted, a});
+  g.save(); g.globalAlpha = a; g.fillStyle = st.lock ? P.amber : P.ok; circle(px + 20, py + 128, 4); g.fill(); g.restore();
+  tx(st.lock ? 'LOCKDOWN ACTIVE' : 'LOCKDOWN DISABLED', px + 32, py + 133, {f:'mono', s:13, ls:2, c:st.lock ? P.amber : P.ok, a});
+  // Abilities (bottom right, same footprint as the existing ability boxes)
+  const ab = [{n:'INVISIBILITY', k:'Q', ch:st.cloakCh, col:P.ok, act:st.cloakUntil > now() ? (st.cloakUntil - now()) / 5 : 0},
+              {n:'SPEED BOOST', k:'L-SHIFT', ch:st.boostCh, col:P.amber, act:0}];
+  ab.forEach((b, i) => {
+    const x = W - 428 + 210 * i, y = H - 80;
+    g.save(); g.globalAlpha = a; g.fillStyle = 'rgba(13,19,25,0.92)'; g.fillRect(x, y, 202, 64); g.restore();
+    const kw = keycap(b.k, x + 10, y + 26, a);
+    tx(b.n, x + 18 + kw, y + 26, {f:'mono', s:12, ls:2, c:b.col, a});
+    for (let j = 0; j < 3; j++){ g.save(); g.globalAlpha = a; g.fillStyle = j < b.ch ? b.col : '#2a3340'; circle(x + 16 + j * 14, y + 46, 4); g.fill(); g.restore(); }
+    tx(b.act > 0 ? 'ACTIVE' : b.ch > 0 ? 'READY' : 'DEPLETED', x + 192, y + 50, {f:'mono', s:11, ls:2, c:P.dim, a, al:'right'});
+    if (b.act > 0){ g.save(); g.globalAlpha = a; g.fillStyle = '#2a3340'; g.fillRect(x + 60, y + 44, 70, 4); g.fillStyle = b.col; g.fillRect(x + 60, y + 44, 70 * cl(b.act), 4); g.restore(); }
+  });
+  // Existing minimap area (top right, unchanged; shown only as a reserved region here)
+  if (!o.noMinimap){
+    const mx = 1002, my = 16, mw = 262, mh = 187;
+    g.save(); g.globalAlpha = a; g.fillStyle = 'rgba(13,19,25,0.85)'; g.fillRect(mx, my, mw, mh);
+    g.setLineDash([4, 4]); g.strokeStyle = '#3a4a5c'; g.strokeRect(mx + 6.5, my + 6.5, mw - 13, mh - 13); g.restore();
+    tx('EXISTING MINIMAP  ·  M', mx + mw / 2, my + mh / 2 + 4, {f:'mono', s:11, ls:2, c:P.dim, a, al:'center'});
+  }
+}
+function drawHudScene(){
+  gameplayFrame('idle');
+  drawHUD(HS);
+  frameTag();
+}
+
+// ---------------------------------------------------------------------------
+// SCENE: Pause
+// ---------------------------------------------------------------------------
+const PAUSE_ITEMS = ['Resume Mission', 'Reinitialize Mission', 'Return to Command'];
+function drawPause(t){
+  gameplayFrame('idle'); drawHUD(HS);
+  overlay('#04050A', 0.78);
+  const a = win(t, 0, 0.35);
+  tx('MISSION SUSPENDED', W / 2, 236, {f:'sans', s:42, w:300, ls:10, c:P.title, a, al:'center'});
+  tx('ALL CLOCKS FROZEN', W / 2, 272, {f:'mono', s:12, ls:4, c:P.dim, a, al:'center'});
+  PAUSE_ITEMS.forEach((s, i) => {
+    const sel = UI.pauseSel === i, h = uiAnim('p' + i, sel ? 1 : 0), y = 350 + i * 48;
+    if (sel && (t % 1.05) < 0.8) tx('›', W / 2 - 150, y, {f:'sans', s:24, c:P.acc, a});
+    tx(s, W / 2 + 4 * h, y, {f:'sans', s:23, w:sel ? 400 : 300, c:sel ? P.title : P.muted, a:a * (0.75 + 0.25 * h), al:'center'});
+    HITS.push({x:W / 2 - 170, y:y - 30, w:340, h:42, hover:() => UI.pauseSel = i, click:() => pauseAction(i)});
+  });
+  g.save(); g.globalAlpha = a * 0.5; g.fillStyle = P.dim; g.fillRect(W / 2 - 220, 540, 440, 1); g.restore();
+  tx('EXTRACTION WINDOW', W / 2 - 110, 578, {f:'mono', s:11, ls:2, c:P.dim, a, al:'center'});
+  tx(mmss(remaining(HS)), W / 2 - 110, 612, {f:'mono', s:28, c:clockColor(remaining(HS)), a, al:'center'});
+  tx('EARTH TIME', W / 2 + 110, 578, {f:'mono', s:11, ls:2, c:P.dim, a, al:'center'});
+  tx(earthStr(HS.elapsed), W / 2 + 110, 610, {f:'mono', s:24, c:P.cool, a, al:'center'});
+  tx('1 local hour = 70 Earth years', W / 2, 650, {f:'ital', s:16, c:P.dim, a, al:'center'});
+}
+
+// ---------------------------------------------------------------------------
+// SCENE: Docking and gameplay transition (24 s)
+// ---------------------------------------------------------------------------
+const DOCK_LINES = [
+  {s:'ESTABLISHING CONNECTION...', at:3.6, c:P.ok},
+  {s:'DOCKING CONFIRMED', at:4.4, c:P.term},
+  {s:'VERIFYING OPERATIVE IDENTITY...', at:5.2, c:P.ok},
+  {s:'IDENTITY MISMATCH', at:6.2, c:P.amber},
+  {s:'UNAUTHORIZED OPERATIVE DETECTED', at:6.9, c:P.danger}];
+const EMERGENCY = [
+  {s:'Wraith? Can you hear me?', at:11.0, cps:22},
+  {s:"I've unlocked your detention cell.", at:12.7, cps:24},
+  {s:'Recover Experiment 42 and reach the extraction airlock.', at:14.5, cps:26},
+  {s:"You have four minutes. You're our last chance.", at:16.9, cps:24}];
+function drawDocking(t){
+  const S = MENU_ST, [px, py] = portOf(S.x, S.y, S.s);
+  if (t < 10.6){
+    g.fillStyle = P.bg; g.fillRect(0, 0, W, H);
+    const ez = ease(win(t, 0.3, 3.8)), z = 1 + 2.4 * ez;
+    g.save();
+    g.translate(lerp(S.x, W / 2, ez), lerp(S.y, H / 2, ez)); g.scale(z, z); g.translate(-S.x, -S.y);
+    SF.draw(t, {lens:{x:MENU_BH.x, y:MENU_BH.y, r:MENU_BH.rs}});
+    kharon(t, 1192, 104, 40, 0.5);
+    BH.draw(t, MENU_BH.x, MENU_BH.y, MENU_BH.rs);
+    const red = t > 6.2;
+    station(t, S.x, S.y, S.s, 1, {dock:red ? P.danger : P.ok, alarm:t > 7.6});
+    const p0 = PARK, p1 = [1180, 610], p2 = [px + 6.6, py], pts = [];
+    for (let i = 24; i >= 0; i--) pts.push(bez(p0, p1, p2, ease(win(t - i * 0.04, 0.6, 3.4))));
+    const k = ease(win(t, 0.6, 3.4)), pos = bez(p0, p1, p2, k), nx = bez(p0, p1, p2, Math.min(1, k + 0.02));
+    const ang = k > 0.97 ? Math.PI : Math.atan2(nx[1] - pos[1], nx[0] - pos[0]);
+    trail(pts, 1 - win(t, 3.2, 3.8), 0.8);
+    shuttle(t, pos[0], pos[1], ang, 0.55, 1, k > 0.97 ? 0 : 0.6);
+    g.restore();
+    drawMenuUI(0, 1 - win(t, 0, 0.6), -5);
+    // Docking control readout
+    const la = 1 - win(t, 7.6, 8.0);
+    tx('NEXUS-7 / DOCKING CONTROL', 120, 480, {f:'mono', s:12, ls:3, c:P.dim, a:la * win(t, 3.4, 3.8)});
+    DOCK_LINES.forEach((L, i) => {
+      let s = typed(L.s, t, L.at, 40);
+      if (s.endsWith('...')) s = s.slice(0, -3) + '.'.repeat(1 + Math.floor(t * 3) % 3);
+      tx(s, 120, 516 + i * 30, {f:'mono', s:17, ls:2, c:L.c, a:la});
+    });
+    // AEGIS interception
+    if (t > 7.6){
+      const e = t - 7.7;
+      overlay('#000', 0.6 * win(t, 7.6, 7.9));          // push the station back so the warning stays readable
+      overlay('#E24B4A', 0.38 * Math.exp(-e * 3) + 0.10 * (0.6 + 0.4 * Math.sin(t * Math.PI)) * (1 - win(t, 9.6, 10.4)));
+      const k1 = Math.max(0, 1 - e / 0.5);
+      tx(typed('AEGIS SECURITY SYSTEM', t, 7.8, 40), W / 2, 300, {f:'mono', s:16, ls:6, c:P.softRed, al:'center'});
+      glitchTx('PROTOCOL ZERO ACTIVATED', W / 2, 362, {f:'sans', s:48, w:400, ls:6, c:'#FFFFFF', al:'center', a:win(t, 8.0, 8.1)}, k1 + 0.15 * (hash(Math.floor(t * 10)) > 0.8), t);
+      tx(typed('COMMUNICATION TERMINATED', t, 8.8, 40), W / 2, 412, {f:'mono', s:16, ls:6, c:P.softRed, al:'center'});
+    }
+    interfere(0.5 * win(t, 9.3, 9.6) * (1 - win(t, 10.2, 10.6)), t);
+    overlay('#000', win(t, 9.6, 10.4));
+    return;
+  }
+  g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
+  if (t < 20){
+    const a = win(t, 10.6, 11.0) * (1 - win(t, 19.2, 19.8)) * (0.92 + 0.08 * hash(Math.floor(t * 12)));
+    comm(t, {x:190, y:150, w:900, h:390, theme:'emergency', a,
+      header:'EMERGENCY CHANNEL  ·  SOURCE UNKNOWN', right:`SIGNAL ${Math.round(12 + Math.sin(t * 4) * 2)}%  ·  DEVICE DAMAGED`,
+      channel:'SURVIVING RESEARCHER  ·  NEXUS-7 INTERNAL', lines:EMERGENCY, size:25, gap:42});
+    interfere(0.12 + 0.5 * win(t, 18.9, 19.4), t);
+    return;
+  }
+  // Gameplay begins: big clock, then the clock moves into its HUD position.
+  const m = ease(win(t, 21.6, 22.9));
+  const fa = win(t, 21.7, 23.0);
+  if (fa > 0){ g.save(); g.globalAlpha = fa; gameplayFrame('idle'); g.restore(); }
+  const ia = win(t, 19.9, 20.5);
+  const lerpT = (bx, by, bs, hx, hy, hs) => [lerp(bx, hx, m), lerp(by, hy, m), lerp(bs, hs, m)];
+  let [x, y, s] = lerpT(W / 2, 270, 16, W / 2 - 95, 34, 11);
+  drawClockBlock(HS, win(t, 22.55, 23.0));
+  if (m < 1){
+    overlay('#000', 0);
+    g.save(); g.globalAlpha = 1 - win(t, 22.6, 23.0);
+    tx('EXTRACTION WINDOW', x, y, {f:'mono', s, ls:lerp(6, 2, m), c:lerp(0, 1, m) > 0.5 ? P.dim : P.acc, a:ia, al:'center'});
+    [x, y, s] = lerpT(W / 2, 372, 104, W / 2 - 95, 68, 30); tx('04:00', x, y, {f:'mono', s, c:'#FFFFFF', a:ia, al:'center'});
+    [x, y, s] = lerpT(W / 2, 440, 14, W / 2 + 95, 34, 11); tx('EARTH TIME', x, y, {f:'mono', s, ls:lerp(4, 2, m), c:P.dim, a:ia, al:'center'});
+    [x, y, s] = lerpT(W / 2, 476, 26, W / 2 + 95, 66, 24); tx('+0y 000d', x, y, {f:'mono', s, c:P.cool, a:ia, al:'center'});
+    g.restore();
+  }
+  drawHUD(HS, win(t, 22.6, 23.4), {noClock:true});
+  if (fa > 0.5) frameTag(win(t, 23, 23.5));
+  if (t > 23.4) tx('CONTROL GRANTED  ·  BOTH CLOCKS START NOW', W / 2, 140, {f:'mono', s:13, ls:3, c:P.ok, a:win(t, 23.4, 23.6) * (1 - win(t, 23.9, 24)), al:'center'});
+}
+
+// ---------------------------------------------------------------------------
+// Ending statistics. Illustrative unless they come from the HUD simulation.
+// ---------------------------------------------------------------------------
+const STATS = {
+  victory:{elapsed:192, pen:0, health:2, guards:4, logs:3, illus:true},
+  timeout:{elapsed:225, pen:15, health:2, guards:3, logs:2, illus:true},
+  elimination:{elapsed:103, pen:0, health:0, guards:1, logs:1, illus:true}};
+
+const RES_ITEMS = {victory:['Re-enter Nexus-7', 'Return to Command', 'Abort Mission'], defeat:['Reinitialize Mission', 'Return to Command']};
+function drawResults(kind, t, a){
+  if (a <= 0) return;
+  const st = STATS[kind], win_ = kind === 'victory';
+  const hc = win_ ? P.ok : P.softRed, vc = win_ ? P.title : '#D3D1C7';
+  const head = win_ ? 'EXTRACTION SUCCESSFUL' : kind === 'timeout' ? 'MISSION FAILED' : 'MISSION FAILED';
+  const sub = win_ ? 'EXPERIMENT 42 RECOVERED' : kind === 'timeout' ? 'PROTOCOL ZERO COMPLETE  ·  NEXUS-7 DESTROYED' : 'OPERATIVE WRAITH  ·  CONNECTION TERMINATED';
+  const close = win_ ? 'They tried to bury the future. You brought it home.' : kind === 'timeout' ? 'The promise remained unfulfilled.' : 'Wraith is no longer responding.';
+  tx(head, 120, 140, {f:'sans', s:40, w:300, ls:8, c:hc, a});
+  tx(sub, 122, 176, {f:'mono', s:14, ls:4, c:win_ ? P.term : P.dim, a});
+  tx(close, 120, 226, {f:'ital', s:22, c:win_ ? P.title : P.muted, a:a * win(t, 0.4, 1.2)});
+  const rows = [['MISSION DURATION', mmss(st.elapsed)], ['EARTH TIME ELAPSED', earthStr(st.elapsed)],
+    ['TIME REMAINING', mmss(remaining(st))], ['HEALTH REMAINING', st.health + ' / 3'],
+    ['GUARDS ELIMINATED', String(st.guards)], ['RESEARCH LOGS DISCOVERED', String(st.logs)]];
+  rows.forEach(([k, v], i) => {
+    const ra = a * win(t, 0.5 + i * 0.08, 0.9 + i * 0.08), y = 282 + i * 36;
+    tx(k, 120, y, {f:'mono', s:13, ls:3, c:P.dim, a:ra});
+    tx(v, 560, y, {f:'mono', s:20, c:i === 1 ? P.cool : vc, a:ra, al:'right'});
+    g.save(); g.globalAlpha = ra * 0.25; g.fillStyle = P.dim; g.fillRect(120, y + 12, 440, 1); g.restore();
+  });
+  if (st.illus) tx('ILLUSTRATIVE VALUES  ·  THE GAME SUPPLIES THE REAL ONES', 120, 512, {f:'mono', s:11, ls:2, c:P.amber, a:a * 0.8});
+  else tx('VALUES FROM THIS PREVIEW RUN', 120, 512, {f:'mono', s:11, ls:2, c:P.ok, a:a * 0.8});
+  const items = RES_ITEMS[win_ ? 'victory' : 'defeat'];
+  items.forEach((s, i) => {
+    const sel = UI.resSel === i, h = uiAnim('r' + kind + i, sel ? 1 : 0), y = 574 + i * 42, ia = a * win(t, 1.0 + i * 0.1, 1.6 + i * 0.1);
+    if (sel && (t % 1.05) < 0.8) tx('›', 96 + 10 * h, y, {f:'sans', s:22, c:P.acc, a:ia});
+    tx(s, 120 + 10 * h, y, {f:'sans', s:21, w:sel ? 400 : 300, c:sel ? P.title : P.muted, a:ia * (0.75 + 0.25 * h)});
+    HITS.push({x:96, y:y - 28, w:360, h:38, hover:() => UI.resSel = i, click:() => resultsAction(win_, i)});
+  });
+}
+
+// ---------------------------------------------------------------------------
+// SCENE: Victory (cinematic 26.2 s, then results)
+// ---------------------------------------------------------------------------
+const WARP = (() => { const r = rng(5), a = []; for (let i = 0; i < 360; i++) a.push({x:r() * 2 - 1, y:(r() * 2 - 1) * 0.6, z:r()}); return a; })();
+const warpSpeed = t => t < 6 ? 0.12 : t < 7.6 ? 0.12 + 2.4 * ease(win(t, 6, 7.4)) : 0.05 + 2.47 * (1 - ease(win(t, 7.6, 9.4)));
+const WARP_D = (() => { const a = [0]; let d = 0; for (let i = 1; i <= 40 * 240; i++){ d += warpSpeed(i / 240) / 240; a.push(d); } return a; })();
+const warpDist = t => WARP_D[Math.max(0, Math.min(WARP_D.length - 1, Math.round(t * 240)))];
+function drawWarp(t, a){
+  if (a <= 0) return;
+  const D = warpDist(t), v = warpSpeed(t);
+  g.save(); g.lineCap = 'round';
+  for (const s of WARP){
+    let z = ((s.z - D) % 1 + 1) % 1; if (z < 0.02) continue;
+    const sx = W / 2 + s.x / z * 220, sy = H / 2 + s.y / z * 220;
+    const pz = Math.min(1, z + v * 0.07), qx = W / 2 + s.x / pz * 220, qy = H / 2 + s.y / pz * 220;
+    g.strokeStyle = `rgba(200,220,255,${(1 - z) * a})`; g.lineWidth = (1 - z) * 2.6;
+    g.beginPath(); g.moveTo(qx, qy); g.lineTo(sx, sy); g.stroke();
+  }
+  g.restore();
+}
+function airlockDoors(t, open, label, labelA){
+  const half = W / 2 * (1 - open);
+  if (half <= 0) return;
+  g.save();
+  const door = (x0, w, edge) => {
+    g.fillStyle = '#1B212B'; g.fillRect(x0, 0, w, H);
+    g.fillStyle = '#252d39'; for (const y of [120, 360, 600]) g.fillRect(x0, y, w, 4);
+    g.fillStyle = '#2f3846'; for (let y = 60; y < H; y += 120) for (const xx of [x0 + 30, x0 + w - 36]) if (xx > x0 && xx < x0 + w) { circle(xx, y, 3); g.fill(); }
+    g.save(); g.beginPath(); g.rect(edge, 0, 30, H); g.clip();
+    g.fillStyle = '#1b1206'; g.fillRect(edge, 0, 30, H); g.fillStyle = '#BA7517';
+    for (let y = -30; y < H + 30; y += 26){ g.beginPath(); g.moveTo(edge, y); g.lineTo(edge + 30, y + 15); g.lineTo(edge + 30, y + 28); g.lineTo(edge, y + 13); g.fill(); }
+    g.restore();
+  };
+  door(0, half, half - 30);
+  door(W - half, half, W - half);
+  g.restore();
+  tx(label, W / 2, 368, {f:'mono', s:22, ls:6, c:P.ok, a:labelA, al:'center'});
+}
+const VIC = [
+  {s:'Dad?', at:14.0, cps:12},
+  {s:"I don't know when you'll hear this.", at:15.2, cps:22},
+  {s:'I kept your last message. I still listen to it sometimes.', at:17.3, cps:22},
+  {s:"I'm still waiting.", at:20.4, cps:18}];
+function drawVictory(t){
+  const st = STATS.victory, R0 = 26.2;
+  g.fillStyle = P.bg; g.fillRect(0, 0, W, H);
+  const spaceA = 1 - win(t, 6.0, 6.6);
+  const BX = 900, BY = 250, RS = 70, SX = 330, SY = 470, SS = 40, [qx, qy] = portOf(SX, SY, SS);
+  if (spaceA > 0 && t < 7){
+    SF.draw(t, {a:spaceA, lens:{x:BX, y:BY, r:RS}});
+    BH.draw(t, BX, BY, RS, spaceA);
+    station(t, SX, SY, SS, spaceA);
+    const p0 = [qx + 10, qy], p1 = [760, 600], p2 = [1420, 140];
+    const kf = tt => Math.pow(win(tt, 2.4, 5.9), 1.6);
+    const pts = []; for (let i = 40; i >= 0; i--) pts.push(bez(p0, p1, p2, kf(t - i * 0.035)));
+    const k = kf(t), pos = bez(p0, p1, p2, k), nx = bez(p0, p1, p2, Math.min(1, k + 0.01));
+    if (t > 2.4) trail(pts, spaceA, 2.2);
+    shuttle(t, pos[0], pos[1], t < 2.4 ? 0 : Math.atan2(nx[1] - pos[1], nx[0] - pos[0]), 1.5, spaceA, t < 2.4 ? 0.2 : 1);
+  }
+  drawWarp(t, win(t, 6.0, 6.4) * (1 - win(t, 9.4, 10.2)));
+  overlay('#E6F1FB', 0.55 * Math.max(0, 1 - Math.abs(t - 7.7) / 0.45));
+  if (t < 2.6) airlockDoors(t, ease(win(t, 0.9, 2.4)), typed('EXTRACTION AUTHORIZED', t, 0.15, 30), 1 - win(t, 0.9, 1.4));
+  if (t > 8.4){
+    const ca = win(t, 8.6, 10.2);
+    SF.draw(t, {a:ca});
+    const dim = t > 13 ? 1 - 0.6 * win(t, 13, 13.8) : 1;
+    earth(t, 930, 380, lerp(130, 150, win(t, 8.6, 13)), ca * dim);
+    if (t < 13.6){
+      const ua = win(t, 9.6, 10.0) * (1 - win(t, 13.0, 13.5)), p = ease(win(t, 10.0, 12.6));
+      tx(p < 1 ? 'EXPERIMENT 42 — UPLOADING' : 'EXPERIMENT 42 — UPLOADED', 120, 300, {f:'mono', s:18, ls:3, c:P.term, a:ua});
+      g.save(); g.globalAlpha = ua; g.fillStyle = '#1c2a33'; g.fillRect(120, 324, 420, 6); g.fillStyle = P.ok; g.fillRect(120, 324, 420 * p, 6); g.restore();
+      tx(Math.round(p * 100) + '%', 540, 356, {f:'mono', s:14, c:P.muted, a:ua, al:'right'});
+      tx('RELAY  ·  EARTH DEEP-SPACE ARRAY', 120, 356, {f:'mono', s:12, ls:2, c:P.dim, a:ua});
+      tx('TRANSFER COMPLETE', 120, 420, {f:'sans', s:34, w:300, ls:6, c:P.ok, a:win(t, 12.7, 13.1) * (1 - win(t, 13.0, 13.5))});
+    }
+  }
+  if (t > 13 && t < 22.6){
+    const a = win(t, 13.0, 13.8) * (1 - win(t, 21.8, 22.4));
+    comm(t, {x:230, y:150, w:820, h:400, theme:'personal', a,
+      header:'PERSONAL MESSAGE  ·  RECEIVED FROM EARTH', right:'EARTH TIME ' + earthStr(st.elapsed),
+      channel:'EARTH  ·  HOME', lines:VIC, gap:42, size:25});
+  }
+  if (t > 22 && t < R0){
+    tx('Some promises transcend time.', W / 2, 372, {f:'ital', s:34, c:P.title, a:win(t, 22.3, 23.3) * (1 - win(t, 25.4, 26.1)), al:'center'});
+  }
+  if (t >= R0 - 0.4){
+    const a = win(t, R0 - 0.4, R0 + 0.6);
+    overlay(P.bg, a);
+    SF.draw(t, {a:a * 0.9});
+    earth(t, 1010, 380, 120, a * 0.8);
+    drawResults('victory', t - R0, a);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SCENE: Timeout defeat (cinematic 15.4 s, then results)
+// ---------------------------------------------------------------------------
+const DEBRIS = (() => { const r = rng(9), a = []; for (let i = 0; i < 46; i++){ const ang = r() * TAU, sp = 30 + r() * 60;
+  a.push({a0:(r() - .5) * 0.24, r0:(r() - .5) * 36, d:r() * 0.9, sz:2 + r() * 4.5, rot:r() * TAU, spin:(r() - .5) * 8, vx:Math.cos(ang) * sp, vy:Math.sin(ang) * sp}); } return a; })();
+function drawDestruction(t, e, cx, cy, rs, base){
+  // e = seconds since the explosion. Stylized: burst outward, then spiral in while stretching.
+  for (const p of DEBRIS){
+    const pr = Math.pow(ease(win(e - p.d, 0, 4.4)), 1.3);
+    const r0 = base.r + p.r0, r = lerp(r0, rs * 0.9, pr);
+    if (r < rs * 1.02) continue;
+    const a = base.a + p.a0 + 0.35 * e + 3.2 * pr * pr;
+    const bo = (1 - Math.exp(-3 * e)) / 3;
+    const x = cx + Math.cos(a) * r + p.vx * bo, y = cy + Math.sin(a) * r * 0.42 + p.vy * bo;
+    if (Math.sin(a) < 0 && Math.hypot(x - cx, y - cy) < rs) continue;   // far side: hidden behind the shadow
+    const st = 1 + 2.6 * pr * pr, hot = cl((pr - 0.45) / 0.4);
+    g.save(); g.translate(x, y); g.rotate(st > 1.6 ? a + Math.PI / 2 : p.rot + p.spin * e);
+    g.globalAlpha = 1 - 0.6 * cl((pr - 0.75) / 0.25);
+    g.fillStyle = hot > 0 ? `rgb(${Math.round(lerp(136, 240, hot))},${Math.round(lerp(135, 162, hot))},${Math.round(lerp(128, 74, hot))})` : '#888780';
+    g.fillRect(-p.sz * st / 2, -p.sz / 2, p.sz * st, p.sz);
+    if (hot > 0.3){ g.globalAlpha = hot * 0.5; g.fillStyle = '#FAC775'; g.fillRect(-p.sz * st / 2 - 2, -p.sz / 2 - 2, p.sz * st + 4, p.sz + 4); }
+    g.restore();
+  }
+}
+function drawTimeout(t){
+  const st = STATS.timeout, R0 = 15.4;
+  g.fillStyle = P.bg; g.fillRect(0, 0, W, H);
+  if (t < 2.7){
+    const sh = 3 * Math.max(0, 1 - t / 1.6);
+    g.save(); g.translate((hash(Math.floor(t * 30)) - .5) * sh * 2, (hash(Math.floor(t * 30) + 7) - .5) * sh * 2);
+    gameplayFrame('idle'); drawHUD({...HS, elapsed:st.elapsed, pen:st.pen, health:st.health}, 1);
+    g.restore();
+    overlay('#E24B4A', 0.12 + 0.08 * (0.5 + 0.5 * Math.sin(t * TAU * 0.6)));
+    vignette(W / 2, H / 2, 260, 760, 0.8);
+    tx('00:00', W / 2, 370, {f:'mono', s:110, c:'#FFFFFF', a:win(t, 0.2, 0.5), al:'center'});
+    tx(typed('PROTOCOL ZERO COMPLETE', t, 0.8, 30), W / 2, 430, {f:'mono', s:22, ls:7, c:P.softRed, al:'center'});
+  } else {
+    const BX = 640, BY = 330, RS = 80, base = {a:0.5, r:300};
+    const e = t - 3.0;
+    SF.draw(t, {lens:{x:BX, y:BY, r:RS}});
+    const flare = 0.7 * Math.max(0, Math.sin(Math.PI * win(t, 4.6, 8.2)));
+    BH.draw(t, BX, BY, RS, 1, {flare});
+    const sx = BX + Math.cos(base.a) * base.r, sy = BY + Math.sin(base.a) * base.r * 0.42;
+    if (e < 0) station(t, sx, sy, 34, 1, {alarm:true});
+    else {
+      drawDestruction(t, e, BX, BY, RS, base);
+      const b = 1 - win(e, 0, 0.6);
+      if (b > 0){ const gr = g.createRadialGradient(sx, sy, 0, sx, sy, 30 + 90 * (1 - b)); gr.addColorStop(0, `rgba(255,236,200,${b})`); gr.addColorStop(1, 'rgba(250,199,117,0)'); g.fillStyle = gr; circle(sx, sy, 120); g.fill(); }
+    }
+    overlay('#FFFFFF', 0.7 * (1 - win(t, 2.7, 3.1)));
+    overlay('#000', 0.82 * win(t, 8.4, 9.2) * (1 - win(t, R0 - 0.6, R0)));
+    const ta = 1 - win(t, R0 - 0.6, R0);
+    if (t > 8.9 && t < R0){
+      glitchTx('SIGNAL LOST', W / 2, 252, {f:'sans', s:46, w:300, ls:10, c:P.title, al:'center', a:win(t, 8.9, 9.1) * ta}, Math.max(0, 1 - (t - 8.9) / 0.5), t);
+      tx('NEXUS-7 DESTROYED', W / 2, 292, {f:'mono', s:15, ls:6, c:P.softRed, a:win(t, 9.3, 9.6) * ta, al:'center'});
+      tx(typed('Experiment 42 was erased.', t, 9.9, 26), W / 2, 362, {f:'ital', s:25, c:'#D3D1C7', a:ta, al:'center'});
+      tx(typed('Earth kept waiting. The signal never came.', t, 11.0, 26), W / 2, 402, {f:'ital', s:25, c:'#D3D1C7', a:ta, al:'center'});
+      tx(typed('The promise remained unfulfilled.', t, 12.6, 24), W / 2, 442, {f:'ital', s:25, c:P.muted, a:ta, al:'center'});
+      tx('EARTH TIME ELAPSED   ' + earthStr(st.elapsed), W / 2, 506, {f:'mono', s:15, ls:3, c:P.muted, a:win(t, 13.6, 14.0) * ta, al:'center'});
+    }
+  }
+  if (t >= R0 - 0.3){
+    const a = win(t, R0 - 0.3, R0 + 0.6);
+    overlay(P.bg, a); SF.draw(t, {a:a * 0.5});
+    BH.draw(t, 1000, 360, 60, a * 0.35);
+    drawResults('timeout', t - R0, a);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SCENE: Elimination defeat (cinematic 14 s, then results)
+// Works on any frozen final gameplay frame: a colour copy and a greyscale copy are cross-faded.
+// ---------------------------------------------------------------------------
+let FROZEN = null, FROZEN_GREY = null;
+function buildFrozen(){
+  FROZEN = document.createElement('canvas'); FROZEN.width = W; FROZEN.height = H;
+  const fg = FROZEN.getContext('2d');
+  // Draw the final frame into FROZEN with the same functions. raylib: LoadImageFromTexture(renderTexture)
+  // then ImageColorGrayscale() once, so no shader is needed for the grey cross-fade.
+  drawInto(fg, () => { gameplayFrame('d2'); drawHUD({...HS, elapsed:STATS.elimination.elapsed, pen:0, health:0}, 1); });
+  FROZEN_GREY = document.createElement('canvas'); FROZEN_GREY.width = W; FROZEN_GREY.height = H;
+  const gg = FROZEN_GREY.getContext('2d');
+  gg.filter = 'grayscale(1) brightness(0.8)'; gg.drawImage(FROZEN, 0, 0);
+}
+function drawInto(ctx, fn){ const save = g; g = ctx; try { fn(); } finally { g = save; } }
+function drawElim(t){
+  const st = STATS.elimination, R0 = 14.0;
+  g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
+  if (!FROZEN) buildFrozen();
+  if (t < 5.8){
+    const z = 1 - 0.7 * ease(win(t, 2.4, 5.2));
+    SF.draw(t, {a:win(t, 2.6, 4.0)});
+    const fa = 1 - win(t, 4.4, 5.6);
+    g.save(); g.translate(PLAYER_AT[0], PLAYER_AT[1]); g.scale(z, z); g.translate(-PLAYER_AT[0], -PLAYER_AT[1]);
+    if (t < 0.4){
+      gameplayFrame(t < 0.18 ? 'd1' : 'd2'); drawHUD({...HS, elapsed:st.elapsed, pen:0, health:t < 0.1 ? 1 : 0}, 1);
+    } else {
+      g.globalAlpha = fa; g.drawImage(FROZEN, 0, 0);
+      g.globalAlpha = fa * win(t, 0.5, 2.3); g.drawImage(FROZEN_GREY, 0, 0);
+      g.globalAlpha = 1;
+    }
+    g.restore();
+    if (t > 0.6){
+      const r = lerp(900, 230, ease(win(t, 0.6, 3.0)));
+      vignette(lerp(PLAYER_AT[0], W / 2, ease(win(t, 2.4, 5.2))), lerp(PLAYER_AT[1], H / 2, ease(win(t, 2.4, 5.2))), r * 0.35, r, 0.95 * fa);
+    }
+    interfere(0.45 * win(t, 4.2, 4.5) * (1 - win(t, 5.0, 5.5)), t);
+    if (t < 0.5) frameTag(1 - win(t, 0.3, 0.5));
+  } else SF.draw(t, {a:1});
+  if (t > 6.2 && t < 9.9){
+    const a = win(t, 6.3, 6.9) * (1 - win(t, 9.2, 9.8));
+    comm(t, {x:230, y:150, w:820, h:360, theme:'terminated', a,
+      header:'OPERATIVE WRAITH / CONNECTION TERMINATED', right:'VITALS  ·  NONE',
+      channel:'SUIT TELEMETRY  ·  BIOMETRIC LINK', lines:[{s:'Wraith is no longer responding.', at:8.2, cps:24}],
+      ecg:1 - win(t, 6.6, 7.6), flat:t > 7.6 ? 1 : 0, lost:win(t, 7.6, 7.9)});
+  }
+  if (t > 9.6 && t < R0){
+    const a = win(t, 9.7, 10.3) * (1 - win(t, R0 - 0.6, R0));
+    comm(t, {x:290, y:170, w:700, h:270, theme:'personal', a,
+      header:'INCOMING  ·  PERSONAL MESSAGE  ·  EARTH', right:(t % 1.2) < 0.8 ? 'NO RESPONSE' : '',
+      channel:'EARTH  ·  HOME', lines:[{s:'Dad? Are you there?', at:10.3, cps:16}]});
+    tx('EARTH TIME ELAPSED  ' + earthStr(st.elapsed) + '     ·     MISSION TIME  ' + mmss(st.elapsed), W / 2, 500, {f:'mono', s:15, ls:2, c:P.muted, a:win(t, 11.6, 12.0) * (1 - win(t, R0 - 0.6, R0)), al:'center'});
+  }
+  if (t >= R0 - 0.3){
+    const a = win(t, R0 - 0.3, R0 + 0.6);
+    overlay(P.bg, a); SF.draw(t, {a:a * 0.45});
+    drawResults('elimination', t - R0, a);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scene registry, runtime and controls
+// ---------------------------------------------------------------------------
+const SCENES = {
+  opening:{label:'Opening cinematic', dur:42, draw:drawOpening, next:'menu', skipTo:'menu'},
+  menu:{label:'Main menu', dur:60, loop:true, draw:drawMenu},
+  intel:{label:'Mission Intelligence', dur:30, loop:true, draw:drawIntel},
+  docking:{label:'Docking transition', dur:24, draw:drawDocking, next:'hud', skipTo:'hud'},
+  hud:{label:'Gameplay HUD', dur:MISSION, sim:true, draw:drawHudScene},
+  pause:{label:'Pause screen', dur:30, loop:true, draw:drawPause},
+  victory:{label:'Victory', dur:32, draw:drawVictory, results:26.2},
+  timeout:{label:'Defeat: time expired', dur:21, draw:drawTimeout, results:15.4},
+  elimination:{label:'Defeat: eliminated', dur:20, draw:drawElim, results:14.0},
+};
+const EXTRA = [['Victory results', 'victory'], ['Timeout results', 'timeout'], ['Elimination results', 'elimination']];
+let cur = 'opening', T = 0, playing = true, speed = 1, last = performance.now();
+const now = () => performance.now() / 1000;
+
+function go(name, t0 = 0){
+  cur = name; T = t0; playing = true; UI.menuSel = 0; UI.pauseSel = 0; UI.resSel = 0; UI.intelHover = false; UI.anim = {};
+  if (name === 'elimination') FROZEN = null;
+  if (name === 'hud' && t0 === 0 && HS.elapsed > 0 && !go.keepHS) resetHS();
+  go.keepHS = false;
+  syncButtons();
+}
+function menuAction(i){
+  if (i === 0) go('docking');
+  else if (i === 1) go('intel');
+  else if (i === 2) go('opening');
+  else abortAt = now();
+}
+function pauseAction(i){
+  if (i === 0){ go.keepHS = true; go('hud'); }
+  else if (i === 1){ resetHS(); go('hud'); }
+  else go('menu');
+}
+function resultsAction(victory, i){
+  if (victory){ if (i === 0){ resetHS(); go('docking'); } else if (i === 1) go('menu'); else abortAt = now(), go('menu'); }
+  else { if (i === 0){ resetHS(); go('hud'); } else go('menu'); }
+}
+function endFromHud(kind){
+  const st = {elapsed:HS.elapsed, pen:HS.pen, health:kind === 'elimination' ? 0 : HS.health, guards:HS.guards, logs:HS.logs, illus:false};
+  if (kind === 'timeout') st.pen = MISSION - HS.elapsed;     // remaining reached zero
+  STATS[kind] = st; go(kind);
+}
+function skip(){
+  const sc = SCENES[cur];
+  if (sc.skipTo){ go(sc.skipTo); return; }
+  if (sc.results != null && T < sc.results) T = sc.results;
+}
+function render(){
+  HITS = [];
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1; g.filter = 'none';
+  SCENES[cur].draw(T);
+}
+function tick(ts){
+  const dt = Math.min(0.05, (ts - last) / 1000); last = ts;
+  for (const k in UI.anim) if (!k.endsWith('_t')) UI.anim[k] += ((UI.anim[k + '_t'] || 0) - UI.anim[k]) * Math.min(1, dt * 10);
+  const sc = SCENES[cur];
+  if (playing){
+    if (sc.sim){
+      HS.elapsed = Math.min(MISSION, HS.elapsed + dt * speed); T = HS.elapsed;
+      if (remaining(HS) <= 0) endFromHud('timeout');
+    } else {
+      T += dt * speed;
+      if (T >= sc.dur){
+        if (sc.loop) T %= sc.dur;
+        else if (chainOn() && sc.next) go(sc.next);
+        else { T = sc.dur; playing = false; }
+      }
+    }
+  }
+  render(); updateUI();
+  requestAnimationFrame(tick);
+}
+
+// ---------- DOM controls ----------
+const $ = id => document.getElementById(id);
+const chainOn = () => $('chain').checked;
+const NOTES = {
+  opening:'Six scenes, about 42 s. Esc or Space skips straight to the menu (the game should also skip automatically on later attempts).',
+  menu:'Keyboard: arrows and Enter. Mouse: hover and click. Neither clock runs on the menu.',
+  intel:'Esc or the Return link goes back to the menu. No puzzle answers are shown.',
+  docking:'About 24 s (extended from the 15–17 s target so every line can be read). Skip jumps to gameplay.',
+  hud:'Simulated gameplay. Both clocks run only here. Use the buttons below to test a wrong answer (mission clock only), the alarm, pause, and each ending with the real values from this run.',
+  pause:'Esc resumes. Clocks are frozen.',
+  victory:'About 26 s of cinematic, then the results screen. Skip jumps to the results.',
+  timeout:'About 15 s of cinematic, then the results screen. Skip jumps to the results.',
+  elimination:'About 14 s of cinematic on the frozen final frame, then the results screen. Skip jumps to the results.'};
+function syncButtons(){
+  document.querySelectorAll('#scenes button').forEach(b => b.classList.toggle('on', b.dataset.s === cur && (+b.dataset.t || 0) === 0));
+  $('hudctl').style.display = cur === 'hud' ? 'flex' : 'none';
+  $('note').textContent = NOTES[cur] || '';
+}
+function updateUI(){
+  const sc = SCENES[cur];
+  $('play').textContent = playing ? 'Pause' : 'Play';
+  $('scrub').value = Math.round(T / sc.dur * 1000);
+  $('time').textContent = sc.sim ? `${HS.elapsed.toFixed(1)} s played` : `${T.toFixed(1)} / ${sc.dur.toFixed(1)} s`;
+}
+for (const [name, sc] of Object.entries(SCENES)){
+  const b = document.createElement('button'); b.textContent = sc.label; b.dataset.s = name;
+  b.onclick = () => { if (name === 'hud') resetHS(); go(name); cv.focus(); }; $('scenes').appendChild(b);
+}
+for (const [label, name] of EXTRA){
+  const b = document.createElement('button'); b.textContent = label; b.dataset.s = name; b.dataset.t = SCENES[name].results;
+  b.onclick = () => { go(name, SCENES[name].results); cv.focus(); }; $('scenes').appendChild(b);
+}
+$('play').onclick = () => { playing = !playing; if (playing && !SCENES[cur].sim && !SCENES[cur].loop && T >= SCENES[cur].dur) T = 0; };
+$('replay').onclick = () => { if (cur === 'hud') resetHS(); go(cur); };
+$('skip').onclick = skip;
+$('speed').onchange = e => speed = +e.target.value;
+$('scrub').oninput = e => {
+  const sc = SCENES[cur], v = e.target.value / 1000 * sc.dur;
+  if (sc.sim) HS.elapsed = v; T = v;
+  if (cur === 'elimination') FROZEN = null;
+};
+$('hWrong').onclick = () => { HS.pen += 15; HS.flashAt = now(); };
+$('hAlarm').onclick = () => { HS.alarm = !HS.alarm; };
+$('hCloak').onclick = () => { if (HS.cloakCh > 0 && HS.cloakUntil < now()){ HS.cloakCh--; HS.cloakUntil = now() + 5; } };
+$('hPause').onclick = () => go('pause');
+$('hWin').onclick = () => endFromHud('victory');
+$('hTime').onclick = () => endFromHud('timeout');
+$('hDead').onclick = () => endFromHud('elimination');
+
+function canvasPos(e){ const r = cv.getBoundingClientRect(); return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height]; }
+function hitAt(x, y){ for (const h of HITS) if (x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h) return h; return null; }
+cv.addEventListener('mousemove', e => { const [x, y] = canvasPos(e); UI.intelHover = false; const h = hitAt(x, y); if (h) h.hover(); cv.style.cursor = h ? 'pointer' : 'default'; });
+cv.addEventListener('click', e => { const [x, y] = canvasPos(e); const h = hitAt(x, y); if (h) h.click(); cv.focus(); });
+window.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  const k = e.key, up = k === 'ArrowUp' || k === 'w' || k === 'W', down = k === 'ArrowDown' || k === 's' || k === 'S', ok = k === 'Enter';
+  if (cur === 'opening' && (k === 'Escape' || k === ' ')){ e.preventDefault(); skip(); return; }
+  if (cur === 'docking' && k === 'Escape'){ skip(); return; }
+  if (cur === 'menu'){ if (up) UI.menuSel = (UI.menuSel + 3) % 4; if (down) UI.menuSel = (UI.menuSel + 1) % 4; if (ok) menuAction(UI.menuSel); }
+  else if (cur === 'intel'){ if (k === 'Escape' || ok) go('menu'); }
+  else if (cur === 'hud'){ if (k === 'Escape' || k === 'p'){ go('pause'); } }
+  else if (cur === 'pause'){ if (up) UI.pauseSel = (UI.pauseSel + 2) % 3; if (down) UI.pauseSel = (UI.pauseSel + 1) % 3; if (ok) pauseAction(UI.pauseSel); if (k === 'Escape') pauseAction(0); }
+  else if (SCENES[cur].results != null && T >= SCENES[cur].results){
+    const n = cur === 'victory' ? 3 : 2;
+    if (up) UI.resSel = (UI.resSel + n - 1) % n; if (down) UI.resSel = (UI.resSel + 1) % n; if (ok) resultsAction(cur === 'victory', UI.resSel);
+  } else if (k === 'Escape') skip();
+  if (up || down || k === ' ') e.preventDefault();
+});
+
+// ---------- Export mode (used by export_frames.py; not needed for normal viewing) ----------
+// ?export=scene:t1,t2|scene2:t3&w=640  -> writes JSON {key:[dataURL...]} into <pre id="out">
+async function runExport(spec, outW){
+  await imgReady;
+  const out = {}, small = document.createElement('canvas');
+  small.width = outW; small.height = Math.round(outW * 9 / 16);
+  const sg = small.getContext('2d');
+  for (const part of spec.split('|')){
+    const [name, times, opt] = part.split(':');
+    const key = name + (opt ? '_' + opt : '');
+    out[key] = [];
+    if (opt === 'alarm') HS.alarm = true;
+    if (opt && opt.startsWith('hs')){ const v = opt.slice(2).split('-'); Object.assign(HS, {elapsed:+v[0], pen:+(v[1] || 0)}); }
+    for (const tt of times.split(',')){
+      cur = name; T = +tt; if (name === 'hud' || name === 'pause') {} if (name === 'elimination') FROZEN = null;
+      render();
+      sg.drawImage(cv, 0, 0, small.width, small.height);
+      out[key].push(small.toDataURL('image/png'));
+    }
+    HS.alarm = false;
+  }
+  const pre = document.createElement('pre'); pre.id = 'out'; pre.textContent = JSON.stringify(out); document.body.appendChild(pre);
+}
+const q = new URLSearchParams(location.search);
+if (q.get('export')){
+  runExport(q.get('export'), +(q.get('w') || 1280));
+} else {
+  imgReady.then(() => { syncButtons(); requestAnimationFrame(t => { last = t; tick(t); }); });
+}
+</script>
+</body>
+</html>
