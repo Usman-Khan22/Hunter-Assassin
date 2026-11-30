@@ -11,6 +11,7 @@ public:
     void Update(MusicTrack track, float volume, bool pause, float deltaTime);
     void RestartGameplay();
     void ToggleMute();
+    void UpdateMorse(char pulse, bool lit);
     const char* Notice() const;
     static void DrawNotice(const char* message);
 
@@ -19,6 +20,8 @@ private:
     void StopFading();
 
     Music tracks_[3]{};
+    Sound morse_[2]{};
+    bool morseActive_ = false;
     bool loaded_[3]{};
     bool ready_ = false;
     bool muted_ = false;

@@ -15,7 +15,7 @@ public:
 
 private:
     enum ObjectType { Assassin, GuardSpawn, Crate, SecurityDoor, ExitDoor, Terminal, Card, ObjectTypeCount };
-    enum TerminalId { NoTerminal, Servers, Security, Control };
+    enum TerminalId { NoTerminal, Servers, Security, Control, FirstLog, LogEnd = FirstLog + 4 };
     enum MissionState { Active, Victory, Defeat };
     enum DefeatReason { Eliminated, TimeExpired };
     struct FacilityObject {
@@ -53,6 +53,12 @@ private:
     void UpdateTerminal(float deltaTime, int terminalKey);
     void CloseTerminal();
     void DrawTerminal() const;
+    void DrawBackupReceiver() const;
+    void DrawResearchLog() const;
+    void StartMorse();
+    void UpdateMorse(float deltaTime);
+    void CloseBackupReceiver();
+    static bool IsResearchLog(TerminalId id) { return id >= FirstLog && id < LogEnd; }
     void ApplyAuthenticationPenalty();
     bool ControlRequirementsMet() const;
     bool TerminalSolved() const;
@@ -151,6 +157,15 @@ private:
     struct Cipher { int fragment; bool solved; };
     Cipher ciphers_[2]{};
     bool terminalVisited_[3]{};
+    static constexpr TilePosition LogTiles[4]{{4, 21}, {18, 26}, {42, 1}, {33, 31}};
+    bool logsRead_[4]{};
+    bool backupReceiver_ = false;
+    bool morsePlaying_ = false;
+    bool morseLit_ = false;
+    float morseRemaining_ = 0;
+    int morseIndex_ = 0;
+    int morseRevealed_[2]{};
+    char morsePulse_ = 0;
     bool extractionAuthorized_ = false;
     bool terminalInputHeld_ = false;
     static constexpr int TerminalInputLimit = 32;

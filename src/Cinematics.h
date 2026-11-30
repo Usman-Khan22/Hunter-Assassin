@@ -17,6 +17,7 @@ struct MissionStats {
     int fragments;
     int incorrectSubmissions;
     double purgeDeducted;
+    int researchLogs;
 };
 
 class Cinematics {

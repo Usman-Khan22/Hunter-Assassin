@@ -13,6 +13,16 @@ constexpr float Transfer = 1.3f;
 constexpr int TemporalAnswer = 21;
 constexpr char HorizonAnswer[] = "event horizon";
 constexpr Rectangle VerifyButton{974, 526, 183, 44};
+constexpr Rectangle BackupButton{868, 577, 290, 36};
+constexpr Rectangle ReplayButton{130, 583, 232, 41};
+constexpr Rectangle ReturnButton{843, 583, 310, 41};
+constexpr float MorseUnit = 0.18f;
+const char* const MorseSignals[]{".----", "./...."};
+const char* const Digits[]{"-----",".----","..---","...--","....-",".....",
+                           "-....","--...","---..","----."};
+const char* const Letters[]{".-","-...","-.-.","-..",".","..-.","--.","....","..",".---",
+                            "-.-",".-..","--","-.","---",".--.","--.-",".-.","...","-",
+                            "..-","...-",".--","-..-","-.--","--.."};
 constexpr Color Black{4, 5, 10, 255}, Teal{159, 225, 203, 255}, Green{93, 202, 165, 255};
 constexpr Color Amber{232, 145, 58, 255}, Red{226, 75, 74, 255}, Cream{244, 232, 210, 255};
 constexpr Color Muted{143, 163, 184, 255}, Grid{28, 55, 60, 255}, Panel{9, 17, 23, 255};
@@ -133,10 +143,59 @@ bool Game::ControlRequirementsMet() const {
 
 bool Game::TerminalSolved() const {
     if (activeTerminal_ == Control) return extractionAuthorized_;
-    return activeTerminal_ != NoTerminal && ciphers_[activeTerminal_ - Servers].solved;
+    return (activeTerminal_ == Servers || activeTerminal_ == Security) &&
+           ciphers_[activeTerminal_ - Servers].solved;
+}
+
+void Game::CloseBackupReceiver() {
+    backupReceiver_ = morsePlaying_ = morseLit_ = false;
+    morsePulse_ = 0;
+    morseRemaining_ = 0;
+    morseIndex_ = 0;
+}
+
+void Game::StartMorse() {
+    if (morsePlaying_) return;
+    morseIndex_ = 0;
+    morseRevealed_[activeTerminal_ - Servers] = 0;
+    morseRemaining_ = 0;
+    morseLit_ = false;
+    morsePlaying_ = true;
+    UpdateMorse(0);
+}
+
+// Advance at most one phase per frame so a slow frame cannot drop a symbol.
+void Game::UpdateMorse(float deltaTime) {
+    if (!morsePlaying_) return;
+    morseRemaining_ -= deltaTime;
+    if (morseRemaining_ > 0) return;
+    const int cipher = activeTerminal_ - Servers;
+    const char* signal = MorseSignals[cipher];
+    if (!morseLit_) {
+        morseLit_ = true;
+        morsePulse_ = signal[morseIndex_];
+        morseRemaining_ = MorseUnit * (morsePulse_ == '-' ? 3 : 1);
+        morseRevealed_[cipher] = morseIndex_ + 1;
+        return;
+    }
+
+    morseLit_ = false;
+    morsePulse_ = 0;
+    ++morseIndex_;
+    if (signal[morseIndex_] == '\0') {
+        morsePlaying_ = false;
+        return;
+    }
+    morseRemaining_ = MorseUnit;
+    if (signal[morseIndex_] == '/') {
+        ++morseIndex_;
+        morseRevealed_[cipher] = morseIndex_;
+        morseRemaining_ = 3 * MorseUnit;
+    }
 }
 
 void Game::CloseTerminal() {
+    CloseBackupReceiver();
     if (activeTerminal_ != NoTerminal) {
         const int keys[]{KEY_W, KEY_A, KEY_S, KEY_D, KEY_Q, KEY_E, KEY_M, KEY_SPACE, KEY_LEFT_SHIFT};
         for (int key : keys) if (IsKeyDown(key)) terminalInputHeld_ = true;
@@ -161,9 +220,35 @@ void Game::ApplyAuthenticationPenalty() {
 }
 
 void Game::UpdateTerminal(float deltaTime, int terminalKey) {
+    if (IsResearchLog(activeTerminal_)) {
+        while (GetCharPressed() != 0) {}
+        return;
+    }
+    const bool backupKey = terminalKey == KEY_F1 || IsKeyPressed(KEY_F1);
+    const bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    const Vector2 mouse = GetMousePosition();
+    if (backupReceiver_) {
+        while (GetCharPressed() != 0) {}
+        if (click && CheckCollisionPointRec(mouse, ReturnButton)) {
+            CloseBackupReceiver();
+        } else if (!morsePlaying_ && (backupKey || (click && CheckCollisionPointRec(mouse, ReplayButton)))) {
+            StartMorse();
+        } else {
+            UpdateMorse(deltaTime);
+        }
+        return;
+    }
     const float step = std::min(deltaTime, 0.05f);
     terminalAge_ += step;
     verificationAge_ += step;
+    if ((activeTerminal_ == Servers || activeTerminal_ == Security) && !TerminalSolved() &&
+        terminalAge_ >= Ready && (terminalFeedback_ == NoFeedback || verificationAge_ >= Verified) &&
+        (backupKey || (click && CheckCollisionPointRec(mouse, BackupButton)))) {
+        backupReceiver_ = true;
+        if (morseRevealed_[activeTerminal_ - Servers] == 0) StartMorse();
+        while (GetCharPressed() != 0) {}
+        return;
+    }
     const bool submit = terminalKey == KEY_ENTER || terminalKey == KEY_KP_ENTER ||
                         IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) ||
                         (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
@@ -229,6 +314,10 @@ void Game::UpdateTerminal(float deltaTime, int terminalKey) {
 }
 
 void Game::DrawTerminal() const {
+    if (IsResearchLog(activeTerminal_)) {
+        DrawResearchLog();
+        return;
+    }
     const Cinematics* font = cinematics_;
     const bool temporal = activeTerminal_ == Servers;
     const bool horizon = activeTerminal_ == Security;
@@ -264,6 +353,10 @@ void Game::DrawTerminal() const {
         TerminalText(font, earth.c_str(), 1041, 80, 23, Teal, Cinematics::Mono);
     }
     DrawRectangle(120, 132, 1038, 1, Grid);
+    if (backupReceiver_) {
+        DrawBackupReceiver();
+        return;
+    }
     TerminalText(font, title, 121, 148, control ? 24 : 27, Cream, Cinematics::Heading);
     TerminalText(font, control && solved ? "PURGE SEQUENCE IRREVERSIBLE" : record, 122, 180, 14, Amber, Cinematics::Mono);
     TerminalText(font, checking ? "VERIFYING" : solved ? "AUTHENTICATED" : "AUTHENTICATION PENDING",
@@ -368,6 +461,10 @@ void Game::DrawTerminal() const {
         }
     }
     DrawLine(120, 625, 1158, 625, Grid);
+    if ((temporal || horizon) && !TerminalSolved() && !checking && terminalAge_ >= Ready) {
+        DrawRectangleLinesEx(BackupButton, 1, Grid);
+        TerminalText(font, "F1  RECOVER BACKUP SIGNAL", 882, 585, 15, Teal, Cinematics::Mono);
+    }
     TerminalText(font, decoded < 1 ? "ENTER / SPACE  REVEAL RECORD" : "ENTER  VERIFY   BACKSPACE  DELETE",
                  121, 639, 15, Muted, Cinematics::Mono);
     TerminalText(font, "ESC  DISCONNECT", 990, 639, 15, Teal, Cinematics::Mono);
@@ -377,4 +474,85 @@ void Game::DrawTerminal() const {
                  1157, 216 + static_cast<int>(342 * terminalAge_ / Connected), Teal);
         TerminalText(font, TextFormat("ESTABLISHING LINK // %s", node), 450, 369, 19, Teal, Cinematics::Mono);
     }
+}
+
+void Game::DrawBackupReceiver() const {
+    const Cinematics* font = cinematics_;
+    const bool temporal = activeTerminal_ == Servers;
+    const int cipher = activeTerminal_ - Servers;
+    TerminalText(font, "BACKUP SIGNAL RECEIVER", 121, 150, 27, Cream, Cinematics::Heading);
+    TerminalText(font, temporal ? "SERVERS // EMERGENCY CHANNEL" : "SECURITY // EMERGENCY CHANNEL",
+                 121, 184, 15, Muted, Cinematics::Mono);
+    DrawRectangle(120, 218, 490, 339, Panel);
+    DrawRectangle(628, 218, 530, 339, Panel);
+    DrawRectangleLines(120, 218, 490, 339, Grid);
+    DrawRectangleLines(628, 218, 530, 339, Grid);
+    TerminalText(font, "RECEIVER / CHRONOS BACKUP", 144, 241, 16, Teal, Cinematics::Mono);
+    DrawCircle(153, 287, 8, morseLit_ ? Amber : Grid);
+    TerminalText(font, morsePlaying_ ? "RECEIVING" : "PLAYBACK STOPPED", 175, 277, 16, Teal, Cinematics::Mono);
+    char signal[12]{};
+    int length = 0;
+    for (int i = 0; i < morseRevealed_[cipher]; ++i) {
+        const char symbol = MorseSignals[cipher][i];
+        if (symbol == '/') signal[length++] = ' ';
+        signal[length++] = symbol;
+        if (symbol == '/') signal[length++] = ' ';
+    }
+    TerminalText(font, signal, 143, 312, 42, Amber, Cinematics::Mono);
+    const bool complete = MorseSignals[cipher][morseRevealed_[cipher]] == '\0' && !morsePlaying_;
+    if (complete) {
+        TerminalText(font, temporal ? "PARTIAL NUMERICAL TELEMETRY RECOVERED" :
+                     "PARTIAL SCIENTIFIC CLASSIFICATION RECOVERED", 144, 387, 14, Green, Cinematics::Mono);
+        TerminalText(font, temporal ? "The final digit of the corrupted timestamp has\nbeen recovered from the emergency transmission." :
+                     "Only the initial characters of the original\nclassification survived signal corruption.",
+                     144, 422, 18, Cream);
+    } else {
+        TerminalText(font, "Partial data is shown as the signal arrives.", 144, 417, 18, Muted);
+    }
+    TerminalText(font, "MORSE DECODING REFERENCE", 651, 242, 17, Teal, Cinematics::Mono);
+    TerminalText(font, "Short pulses are dots. Long pulses are dashes.", 651, 275, 17, Cream);
+    const int columns = temporal ? 2 : 4;
+    const int count = temporal ? 10 : 26;
+    for (int i = 0; i < count; ++i) {
+        const int x = 652 + (i % columns) * (temporal ? 233 : 120);
+        const int y = 316 + (i / columns) * 31;
+        const char label = static_cast<char>((temporal ? '0' : 'A') + i);
+        TerminalText(font, TextFormat("%c  %s", label, temporal ? Digits[i] : Letters[i]),
+                     static_cast<float>(x), static_cast<float>(y), 17, Cream, Cinematics::Mono);
+    }
+    DrawRectangleLinesEx(ReplayButton, 1, Grid);
+    DrawRectangleLinesEx(ReturnButton, 1, Grid);
+    TerminalText(font, morsePlaying_ ? "SIGNAL IN PROGRESS" : "F1  REPLAY SIGNAL", 145, 595,
+                 16, morsePlaying_ ? Muted : Teal, Cinematics::Mono);
+    TerminalText(font, "ESC  RETURN TO RESEARCH RECORD", 856, 595, 15, Teal, Cinematics::Mono);
+    TerminalText(font, "BACKUP CHANNEL / LIVE SESSION", 130, 642, 14, Muted, Cinematics::Mono);
+}
+
+void Game::DrawResearchLog() const {
+    struct Record { const char* id; const char* title; const char* body; };
+    static constexpr Record records[]{
+        {"LOG 041 / LABORATORY", "PROJECT CHRONOS // EXPERIMENTAL RECORD",
+         "Forty-one attempts. Forty-one failures. Today, for the first time, the field remained\nstable. Experiment 42 may be the beginning of something greater than any of us imagined."},
+        {"LOG 017 / MAINTENANCE", "ENGINEERING // PRIVATE RECORD",
+         "AEGIS received an encrypted directive outside the station's normal command network.\nThe researchers weren't informed. Whatever it contains, someone wanted it hidden from us."},
+        {"LOG 063 / SECURITY", "INTERNAL SECURITY // RESTRICTED",
+         "The researchers intend to release the findings without sponsor authorization. Command has\nclassified unrestricted transmission of Experiment 42 as a critical security threat."},
+        {"LOG 009 / REACTOR", "EMERGENCY SYSTEMS // FINAL ENTRY",
+         "Protocol Zero is irreversible once initiated. Even a successful archive recovery cannot\nstop the purge. Whoever finds this, don't try to save the station. Get the research out."}
+    };
+    const Record& record = records[activeTerminal_ - FirstLog];
+    const Cinematics* font = cinematics_;
+    DrawRectangle(0, 0, 1280, 720, Fade(Black, .76f));
+    DrawRectangle(138, 147, 1004, 423, Black);
+    DrawRectangleLines(138, 147, 1004, 423, Grid);
+    DrawLine(138, 147, 1142, 147, Teal);
+    if (font != nullptr) font->DrawClocks(SecondsRemaining(), elapsedGameplay_, TimerColor());
+    TerminalText(font, "CHRONOS OS", 169, 171, 33, Teal, Cinematics::Heading);
+    TerminalText(font, "SECURE RESEARCH ENVIRONMENT / ARCHIVE", 170, 219, 15, Muted, Cinematics::Mono);
+    DrawLine(169, 250, 1111, 250, Grid);
+    TerminalText(font, record.id, 170, 272, 18, Amber, Cinematics::Mono);
+    TerminalText(font, record.title, 170, 310, 24, Cream, Cinematics::Heading);
+    TerminalText(font, record.body, 170, 376, 19, Cream);
+    DrawLine(169, 503, 1111, 503, Grid);
+    TerminalText(font, "ESC  CLOSE RECORD", 170, 525, 16, Teal, Cinematics::Mono);
 }

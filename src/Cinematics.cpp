@@ -670,6 +670,9 @@ void Cinematics::DrawIntelligence() const {
     Text("Enter Temporal first, then Horizon.", 668, 555, 19, 0, Muted, a);
     Text("Incorrect submissions accelerate the purge.", 668, 584, 19, 0, Accent, a);
     Text("Recovering the archive does not stop Protocol Zero.", 668, 613, 19, 0, Muted, a);
+    Text("Corrupted scientific records may contain recoverable backup signals.", 100, 629, 16, 0, Muted, a);
+    Text("Use the integrated Morse reference to interpret partial hints.", 100, 650, 16, 0, Muted, a);
+    Text("Optional research logs document Project Chronos and Protocol Zero.", 668, 640, 16, 0, Muted, a);
     float backX = 120;
     Color backColor = Muted;
     if (backHovered_) {
@@ -1012,17 +1015,17 @@ void Cinematics::DrawResults() const {
     const char* labels[]{"MISSION DURATION", "EARTH TIME ELAPSED", "PURGE TIME REMAINING", "HEALTH REMAINING",
                          "GUARDS ELIMINATED", "REINFORCEMENTS SPAWNED", "ACCESS CARDS RECOVERED",
                          "AUTHORIZATION FRAGMENTS", "INCORRECT AUTHENTICATIONS", "PURGE TIME LOST",
-                         "EXPERIMENT 42 TRANSMISSION"};
+                         "EXPERIMENT 42 TRANSMISSION", "RESEARCH LOGS ACCESSED"};
     const std::string values[]{
         TextFormat("%02d:%02d", elapsed / 60, elapsed % 60), EarthTime(stats_.elapsed),
         TextFormat("%02d:%02d", stats_.remaining / 60, stats_.remaining % 60),
         TextFormat("%d / 3", stats_.health), TextFormat("%d / %d", stats_.eliminated, stats_.guardCount),
         TextFormat("%d", stats_.reinforcements), TextFormat("%d / 2", stats_.cards),
         TextFormat("%d / 2", stats_.fragments), TextFormat("%d", stats_.incorrectSubmissions),
-        TextFormat("%.2f s", stats_.purgeDeducted), won ? "COMPLETE" : "NOT TRANSMITTED"
+        TextFormat("%.2f s", stats_.purgeDeducted), won ? "COMPLETE" : "NOT TRANSMITTED", TextFormat("%d / 4", stats_.researchLogs)
     };
-    for (int i = 0; i < 11; ++i) {
-        const float y = 234 + 28 * i;
+    for (int i = 0; i < 12; ++i) {
+        const float y = 234 + 26 * i;
         const float row = Win(time_, 0.08f * i, 0.48f + 0.08f * i);
         Text(labels[i], 120, y, 15, 1, Muted, row, 0, Mono);
         Text(values[i].c_str(), 662, y, 19, 1, i == 1 ? Cool : Title, row, 1, Mono);

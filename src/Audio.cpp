@@ -1,6 +1,7 @@
 #include "Audio.h"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 namespace {
@@ -8,6 +9,23 @@ constexpr float FadeDuration = 0.7f;
 
 int Index(MusicTrack track) {
     return static_cast<int>(track);
+}
+
+// A quiet sine wave with six-millisecond ramps at both ends.
+Sound MakeMorseTone(int units) {
+    constexpr int rate = 22000;
+    constexpr int samplesPerUnit = 3960;
+    constexpr int ramp = 132;
+    const int count = samplesPerUnit * units;
+    short samples[3 * samplesPerUnit]{};
+    for (int i = 0; i < count; ++i) {
+        const int edge = std::min(i, count - 1 - i);
+        const float envelope = std::min(1.0f, static_cast<float>(edge) / ramp);
+        samples[i] = static_cast<short>(25000 * envelope *
+                     std::sin(2.0 * 3.141592653589793 * 650.0 * i / rate));
+    }
+    Wave wave{static_cast<unsigned int>(count), rate, 16, 1, samples};
+    return LoadSoundFromWave(wave);
 }
 }
 
@@ -32,6 +50,12 @@ void Audio::Initialize(const char* directory) {
         }
         tracks_[i].looping = i != Index(MusicTrack::Victory);
     }
+    morse_[0] = MakeMorseTone(1);
+    morse_[1] = MakeMorseTone(3);
+    for (Sound sound : morse_) {
+        if (IsSoundValid(sound)) SetSoundVolume(sound, 0.20f);
+        else TraceLog(LOG_WARNING, "Audio: Morse tone unavailable.");
+    }
 }
 
 void Audio::StopFading() {
@@ -41,6 +65,8 @@ void Audio::StopFading() {
 
 void Audio::Shutdown() {
     if (!ready_) return;
+    UpdateMorse(0, false);
+    for (Sound sound : morse_) if (IsSoundValid(sound)) UnloadSound(sound);
     StopFading();
     if (active_ != MusicTrack::Silent) StopMusicStream(tracks_[Index(active_)]);
     active_ = MusicTrack::Silent;
@@ -122,7 +148,23 @@ void Audio::Update(MusicTrack track, float volume, bool pause, float deltaTime) 
 
 void Audio::ToggleMute() {
     muted_ = !muted_;
+    if (muted_) UpdateMorse(0, false);
     noticeTime_ = 1.8f;
+}
+
+void Audio::UpdateMorse(char pulse, bool lit) {
+    if (!ready_) return;
+    if (morseActive_ && (!lit || muted_ || pulse != 0)) {
+        for (Sound sound : morse_) if (IsSoundValid(sound)) StopSound(sound);
+        morseActive_ = false;
+    }
+    if (lit && !muted_ && (pulse == '.' || pulse == '-')) {
+        const Sound sound = morse_[pulse == '-' ? 1 : 0];
+        if (IsSoundValid(sound)) {
+            PlaySound(sound);
+            morseActive_ = true;
+        }
+    }
 }
 
 const char* Audio::Notice() const {

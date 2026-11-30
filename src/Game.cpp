@@ -38,7 +38,7 @@ void Game::Run() {
                 if (pressed == KEY_F2) mute = true;
                 if (pressed == KEY_UP || pressed == KEY_DOWN || pressed == KEY_W || pressed == KEY_S ||
                     pressed == KEY_ENTER || pressed == KEY_KP_ENTER || pressed == KEY_R ||
-                    pressed == KEY_BACKSPACE || pressed == KEY_SPACE) menuKey = pressed;
+                    pressed == KEY_BACKSPACE || pressed == KEY_SPACE || pressed == KEY_F1) menuKey = pressed;
                 pressed = GetKeyPressed();
             }
             if (mute) audio.ToggleMute();
@@ -86,7 +86,8 @@ void Game::Run() {
                 cinematics.BeginEnding({outcome, elapsedGameplay_, SecondsRemaining(), player_.Health(),
                                         eliminated, static_cast<int>(guards_.size()), reinforcementCount_,
                                         cards_[0] + cards_[1], ciphers_[0].solved + ciphers_[1].solved,
-                                        incorrectSubmissions_, purgeDeducted_},
+                                        incorrectSubmissions_, purgeDeducted_,
+                                        logsRead_[0] + logsRead_[1] + logsRead_[2] + logsRead_[3]},
                                        GetWorldToScreen2D(player_.Position(), camera_));
                 collapseTime = 0;
                 if (cinematics.NeedsFinalFrame()) CaptureEndingFrame(cinematics);
@@ -112,6 +113,8 @@ void Game::Run() {
                 volume = 0.35f;
             }
             audio.Update(music, volume, paused, deltaTime);
+            audio.UpdateMorse(morsePulse_, screen == Screen::Playing && backupReceiver_ && morseLit_);
+            morsePulse_ = 0;
             if (screen == Screen::Playing || screen == Screen::Paused || cinematics.DockingReveal() >= 0) {
                 Render(audio.Notice());
             } else {
@@ -256,6 +259,14 @@ void Game::ValidateDecoratedFacility() {
         }
     }
     std::vector<TilePosition> path;
+    for (const TilePosition tile : LogTiles) {
+        if (IsReservedForSolidProp(tile) || !pathfinder_.FindPath(map_, spawn, tile, path)) {
+            throw std::runtime_error("Research log access point is obstructed or reserved.");
+        }
+        for (const FacilityObject& object : objects_) {
+            if (object.tile == tile) throw std::runtime_error("Research log overlaps a facility object.");
+        }
+    }
     for (const FacilityObject& object : objects_) {
         if (object.type != Crate && object.type != SecurityDoor && object.type != ExitDoor &&
             !pathfinder_.FindPath(map_, spawn, object.tile, path)) {
@@ -540,14 +551,30 @@ void Game::UpdateAccess(float deltaTime) {
             nearbyDoor_ = -1;
         }
     }
+    // Logs use walkable access points and the same reach and sight tests as terminals.
+    for (int i = 0; i < 4; ++i) {
+        const Vector2 center = TileMap::TileCenter(LogTiles[i]);
+        const float distance = std::hypot(center.x - position.x, center.y - position.y);
+        if (distance <= range && (distance < nearestDistance ||
+            (distance == nearestDistance && nearbyDoor_ < 0 && nearbyTerminal_ == NoTerminal)) &&
+            map_.HasClearLine(position, center)) {
+            nearestDistance = distance;
+            nearbyTerminal_ = static_cast<TerminalId>(FirstLog + i);
+            nearbyDoor_ = -1;
+        }
+    }
     if (!IsKeyPressed(KEY_E)) {
         return;
     }
     if (nearbyTerminal_ != NoTerminal) {
         activeTerminal_ = nearbyTerminal_;
-        const int node = activeTerminal_ - Servers;
-        terminalAge_ = terminalVisited_[node] ? 1.15f : 0;
-        terminalVisited_[node] = true;
+        if (IsResearchLog(activeTerminal_)) {
+            logsRead_[activeTerminal_ - FirstLog] = true;
+        } else {
+            const int node = activeTerminal_ - Servers;
+            terminalAge_ = terminalVisited_[node] ? 1.15f : 0;
+            terminalVisited_[node] = true;
+        }
         // Discard characters typed on the same frame as the interaction key.
         while (GetCharPressed() != 0) {}
         return;
@@ -604,6 +631,8 @@ void Game::ResetRound() {
     ciphers_[1] = {GetRandomValue(0, 98), false};
     if (ciphers_[1].fragment >= ciphers_[0].fragment) ++ciphers_[1].fragment;
     for (bool& visited : terminalVisited_) visited = false;
+    for (bool& read : logsRead_) read = false;
+    for (int& count : morseRevealed_) count = 0;
     terminalInputHeld_ = false;
     incorrectSubmissions_ = 0;
     purgeDeducted_ = 0;
@@ -644,7 +673,8 @@ void Game::Update(float deltaTime, bool escapePressed, int terminalKey) {
     const bool terminalWasOpen = activeTerminal_ != NoTerminal;
     const bool escape = escapePressed || IsKeyPressed(KEY_ESCAPE);
     if (escape) {
-        CloseTerminal();
+        if (backupReceiver_) CloseBackupReceiver();
+        else CloseTerminal();
     }
     if (terminalInputHeld_ && !terminalWasOpen) {
         terminalInputHeld_ = false;
@@ -1112,7 +1142,8 @@ void Game::DrawFrame(bool showClock) const {
     }
     if (missionState_ == Active) {
         if (activeTerminal_ == NoTerminal && nearbyTerminal_ != NoTerminal) {
-            DrawText("E  Use terminal", 320, ScreenHeight - 40, 18, RAYWHITE);
+            const char* label = IsResearchLog(nearbyTerminal_) ? "[E] READ RESEARCH LOG" : "E  Use terminal";
+            DrawText(label, 320, ScreenHeight - 40, 18, RAYWHITE);
         } else if (activeTerminal_ == NoTerminal && nearbyDoor_ >= 0) {
             const char* prompt = "E  Interact with door";
             if (map_.Door(nearbyDoor_).lockdown) {
