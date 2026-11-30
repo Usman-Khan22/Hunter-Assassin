@@ -19,6 +19,8 @@ facility, characters or gameplay systems.
 4. **Implement it:** `RAYLIB_IMPLEMENTATION_GUIDE.md` covers the state machine, clock rules, the frozen-frame technique, the canvas-to-raylib mapping, fonts, performance and the integration checklist.
    - `src/raylib_reference/` has compiled, working C++ for the reusable effects.
 
+> This original cinematic reference preserves the four-minute prototype. The current game uses a six-minute mission and displays +7y 000d after 360 seconds of active gameplay.
+
 ## Contents
 
 ```

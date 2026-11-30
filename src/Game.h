@@ -80,7 +80,7 @@ private:
     void DrawAbilityHud() const;
     void DrawHudText(const char* text, int x, int y, int size, Color color, bool mono = false) const;
     void ClearLaserCombat();
-    void Render() const;
+    void Render(const char* musicNotice = nullptr) const;
     void DrawFrame(bool showClock = true) const;
     void Shutdown();
     Vector2 ClampCameraTarget(Vector2 target) const;
@@ -115,8 +115,8 @@ private:
     static constexpr float ProjectileSpeed = 480.0f;
     static constexpr float ProjectileLifetime = 1.0f;
     static constexpr int ProjectileDamage = 1;
-    static constexpr int MissionDuration = 240;
-    static constexpr int MinimapTilePixels = 5;
+    static constexpr int MissionDuration = 360;
+    static constexpr int MinimapTilePixels = 4;
     static constexpr int MinimapMargin = 16;
     static constexpr int MinimapPadding = 6;
     static constexpr TilePosition AbilityTiles[AbilityCount]{{8, 18}, {22, 30}};

@@ -1,4 +1,5 @@
 #include "Cinematics.h"
+#include "Audio.h"
 
 #include <stdexcept>
 
@@ -43,7 +44,7 @@ const std::vector<CommLine> EmergencyLines{
     {"Wraith? Can you hear me?", 11, 22},
     {"I've unlocked your detention cell.", 12.7f, 24},
     {"Recover Experiment 42 and reach the extraction airlock.", 14.5f, 26},
-    {"You have four minutes. You're our last chance.", 16.9f, 24}
+    {"You have six minutes. You're our last chance.", 16.9f, 24}
 };
 const std::vector<CommLine> InterceptLines{
     {"Experiment 42 is stable.", 19.0f, 22},
@@ -661,8 +662,8 @@ void Cinematics::DrawIntelligence() const {
 
     Text("1 LOCAL HOUR  =  70 EARTH YEARS", 100, 438, 18, 1, Title, a, 0, Mono);
     Text("About 7.1 Earth days pass for every second\nyou spend inside.", 100, 470, 20, 0, Muted, a);
-    Text("A full four-minute mission costs about\n4 years and 243 days.", 100, 530, 20, 0, Muted, a);
-    Text("Extraction window: 04:00.\nBoth clocks freeze during pause.", 100, 590, 20, 0, Muted, a);
+    Text("A full six-minute mission costs\n7 Earth years.", 100, 530, 20, 0, Muted, a);
+    Text("Extraction window: 06:00.\nBoth clocks freeze during pause.", 100, 590, 20, 0, Muted, a);
 
     Text("Each solved cipher reveals a two-digit fragment.", 668, 497, 19, 0, Muted, a);
     Text("Control requires both cards and both fragments.", 668, 526, 19, 0, Muted, a);
@@ -1037,7 +1038,7 @@ void Cinematics::DrawResults() const {
     Text("R  RE-ENTER", 1240, 681, 16, 1, Muted, a, 1, Mono);
 }
 
-void Cinematics::Render() const {
+void Cinematics::Render(const char* musicNotice) const {
     // Render offscreen only when interference needs to sample the completed frame.
     float interference = 0;
     if (screen_ == Screen::Opening) interference = InterferenceAmount(OpeningCue(time_));
@@ -1070,6 +1071,7 @@ void Cinematics::Render() const {
         DrawTextureRec(frame_.texture, {0, 0, W, -H}, {0, 0}, WHITE);
         Interference(frame_, interference, time_);
         if (docking && cue < 10.6f) DrawRectangle(0, 0, 1280, 720, Fade01(BLACK, Win(cue, 9.6f, 10.4f)));
+        Audio::DrawNotice(musicNotice);
         EndDrawing();
         return;
     }
@@ -1092,5 +1094,6 @@ void Cinematics::Render() const {
         if (cue >= 10.4f && cue < 10.6f) DrawRectangle(0, 0, 1280, 720, BLACK);
     }
     End2D();
+    Audio::DrawNotice(musicNotice);
     EndDrawing();
 }

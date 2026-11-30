@@ -10,6 +10,7 @@
                 "-g",
                 "-std=c++17",
                 "src/main.cpp",
+                "src/Audio.cpp",
                 "src/Game.cpp",
                 "src/Terminal.cpp",
                 "src/Cinematics.cpp",

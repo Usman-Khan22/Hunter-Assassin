@@ -1,6 +1,7 @@
 #include "Game.h"
 #include "Artwork.h"
 #include "Cinematics.h"
+#include "Audio.h"
 
 #include <algorithm>
 #include <cmath>
@@ -12,10 +13,13 @@
 
 void Game::Run() {
     Cinematics cinematics;
+    Audio audio;
     Initialize();
     try {
-        const auto fonts = std::filesystem::u8path(GetApplicationDirectory()) / "assets" / "fonts";
+        const auto assets = std::filesystem::u8path(GetApplicationDirectory()) / "assets";
+        const auto fonts = assets / "fonts";
         cinematics.Initialize(fonts.u8string().c_str());
+        audio.Initialize((assets / "audio" / "music").u8string().c_str());
         cinematics_ = &cinematics;
         bool waitingForRelease = false;
         float collapseTime = 0;
@@ -25,46 +29,41 @@ void Game::Run() {
             // Preserve short transition taps even if press and release land in one input poll.
             bool escape = IsKeyPressed(KEY_ESCAPE);
             bool space = IsKeyPressed(KEY_SPACE);
+            bool mute = IsKeyPressed(KEY_F2);
             int menuKey = 0;
             int pressed = GetKeyPressed();
             while (pressed != 0) {
                 if (pressed == KEY_ESCAPE) escape = true;
                 if (pressed == KEY_SPACE) space = true;
+                if (pressed == KEY_F2) mute = true;
                 if (pressed == KEY_UP || pressed == KEY_DOWN || pressed == KEY_W || pressed == KEY_S ||
                     pressed == KEY_ENTER || pressed == KEY_KP_ENTER || pressed == KEY_R ||
                     pressed == KEY_BACKSPACE || pressed == KEY_SPACE) menuKey = pressed;
                 pressed = GetKeyPressed();
             }
+            if (mute) audio.ToggleMute();
             if (previous != Screen::Playing) {
                 cinematics.Update(deltaTime, escape, space, menuKey);
                 if (cinematics.ExitRequested()) break;
-                if (cinematics.TakeRestart() ||
+                const bool restart = cinematics.TakeRestart();
+                if (restart ||
                     (previous != Screen::Docking && cinematics.ActiveScreen() == Screen::Docking)) {
                     ResetRound();
+                    if (restart) audio.RestartGameplay();
                 }
-                if (cinematics.ActiveScreen() == Screen::Paused || cinematics.DockingReveal() >= 0) {
-                    Render();
-                } else if (cinematics.ActiveScreen() == Screen::Playing) {
+                if (cinematics.ActiveScreen() == Screen::Playing) {
                     waitingForRelease = true;
-                    Render();
-                } else {
-                    if (cinematics.NeedsFinalFrame()) {
-                        const float next = cinematics.CollapseTime();
-                        player_.AdvanceAnimation(next - collapseTime);
-                        collapseTime = next;
-                        CaptureEndingFrame(cinematics);
-                    }
-                    cinematics.Render();
                 }
-                continue;
-            }
-            if (!waitingForRelease && missionState_ == Active && activeTerminal_ == NoTerminal && escape) {
+                if (cinematics.NeedsFinalFrame()) {
+                    const float next = cinematics.CollapseTime();
+                    player_.AdvanceAnimation(next - collapseTime);
+                    collapseTime = next;
+                    CaptureEndingFrame(cinematics);
+                }
+            } else if (!waitingForRelease && missionState_ == Active && activeTerminal_ == NoTerminal && escape) {
                 cinematics.Pause();
-                Render();
-                continue;
-            }
-            // Quarantine held front-end inputs before starting the mission clock.
-            if (waitingForRelease) {
+            } else if (waitingForRelease) {
+                // Quarantine held front-end inputs before starting the mission clock.
                 const int keys[] = {KEY_W, KEY_A, KEY_S, KEY_D, KEY_SPACE, KEY_ESCAPE,
                                     KEY_E, KEY_Q, KEY_LEFT_SHIFT, KEY_M, KEY_F3, KEY_R,
                                     KEY_ENTER, KEY_KP_ENTER};
@@ -75,7 +74,7 @@ void Game::Run() {
             } else {
                 Update(deltaTime, escape, menuKey);
             }
-            if (missionState_ != Active) {
+            if (cinematics.ActiveScreen() == Screen::Playing && missionState_ != Active) {
                 Ending outcome = Ending::Extraction;
                 if (missionState_ == Defeat) {
                     outcome = defeatReason_ == TimeExpired ? Ending::Timeout : Ending::Elimination;
@@ -91,18 +90,43 @@ void Game::Run() {
                                        GetWorldToScreen2D(player_.Position(), camera_));
                 collapseTime = 0;
                 if (cinematics.NeedsFinalFrame()) CaptureEndingFrame(cinematics);
-                cinematics.Render();
-                continue;
             }
-            Render();
+
+            const Screen screen = cinematics.ActiveScreen();
+            const bool paused = screen == Screen::Paused || cinematics.BriefingFromPause();
+            MusicTrack music = MusicTrack::Cinematic;
+            float volume = 0.45f;
+            if (screen == Screen::Playing || paused) {
+                music = MusicTrack::Gameplay;
+                volume = activeTerminal_ == NoTerminal ? 0.30f : 0.20f;
+            } else if (screen == Screen::Ending || screen == Screen::Results) {
+                music = missionState_ == Victory ? MusicTrack::Victory : MusicTrack::Silent;
+                volume = 0.65f;
+            } else if (screen == Screen::Startup) {
+                music = MusicTrack::Silent;
+            } else if (screen == Screen::Opening) {
+                volume = 0.65f;
+            } else if (screen == Screen::Docking) {
+                volume = 0.60f;
+            } else if (screen == Screen::Intelligence) {
+                volume = 0.35f;
+            }
+            audio.Update(music, volume, paused, deltaTime);
+            if (screen == Screen::Playing || screen == Screen::Paused || cinematics.DockingReveal() >= 0) {
+                Render(audio.Notice());
+            } else {
+                cinematics.Render(audio.Notice());
+            }
         }
     } catch (...) {
         cinematics_ = nullptr;
+        audio.Shutdown();
         cinematics.Shutdown();
         Shutdown();
         throw;
     }
     cinematics_ = nullptr;
+    audio.Shutdown();
     cinematics.Shutdown();
     Shutdown();
 }
@@ -980,7 +1004,7 @@ Vector2 Game::ClampCameraTarget(Vector2 target) const {
     };
 }
 
-void Game::Render() const {
+void Game::Render(const char* musicNotice) const {
     BeginDrawing();
     if (cinematics_ != nullptr && cinematics_->DockingReveal() >= 0) {
         const float reveal = cinematics_->DockingReveal();
@@ -994,6 +1018,7 @@ void Game::Render() const {
             cinematics_->DrawPause(SecondsRemaining(), elapsedGameplay_, TimerColor());
         }
     }
+    Audio::DrawNotice(musicNotice);
     EndDrawing();
 }
 
@@ -1150,31 +1175,25 @@ void Game::DrawMinimap() const {
     const int x = ScreenWidth - MinimapMargin - MinimapPadding - width;
     const int y = MinimapMargin + MinimapPadding;
     const float pixelsPerUnit = static_cast<float>(MinimapTilePixels) / TileMap::TileSize;
-    DrawRectangle(x - MinimapPadding, y - MinimapPadding,
-                  width + 2 * MinimapPadding, height + 2 * MinimapPadding, Color{13, 19, 25, 235});
+    const Rectangle panel{static_cast<float>(x - MinimapPadding), static_cast<float>(y - MinimapPadding),
+                          static_cast<float>(width + 2 * MinimapPadding),
+                          static_cast<float>(height + 2 * MinimapPadding)};
+    DrawRectangleRec(panel, Color{39, 52, 64, 122});
+    DrawRectangleLinesEx(panel, 1, Color{143, 163, 184, 105});
     BeginScissorMode(x, y, width, height);
-    DrawRectangle(x, y, width, height, Color{65, 81, 95, 255});
 
     for (int row = 0; row < map_.Height(); ++row) {
         for (int column = 0; column < map_.Width(); ++column) {
             const int doorIndex = map_.DoorAt({column, row});
-            Color color{24, 31, 44, 255};
+            Color color{12, 19, 29, 125};
             if (doorIndex >= 0) {
                 const FacilityDoor& door = map_.Door(doorIndex);
-                if (door.lockdown) {
-                    color = Color{50, 108, 77, 255};
-                    if (extractionAuthorized_ && cards_[0] && cards_[1]) {
-                        color = Color{114, 255, 151, 255};
-                    }
-                } else if (door.open) {
-                    continue;
-                } else {
-                    color = Color{244, 88, 94, 255};
-                }
+                if (door.open) continue;
+                color = Color{244, 88, 94, 174};
             } else if (map_.HasCrate(column, row)) {
-                color = Color{176, 121, 75, 255};
+                color = Color{176, 121, 75, 155};
             } else if (map_.HasSolidProp(column, row)) {
-                color = Color{132, 109, 80, 255};
+                color = Color{132, 109, 80, 155};
             } else if (!map_.IsWall(column, row)) {
                 continue;
             }
@@ -1183,35 +1202,24 @@ void Game::DrawMinimap() const {
         }
     }
 
-    // Convert the camera's screen bounds to world units, then to minimap pixels.
-    const float left = std::clamp((camera_.target.x - camera_.offset.x / camera_.zoom) * pixelsPerUnit,
-                                  0.0f, static_cast<float>(width));
-    const float right = std::clamp((camera_.target.x + (ScreenWidth - camera_.offset.x) / camera_.zoom) *
-                                   pixelsPerUnit, 0.0f, static_cast<float>(width));
-    const float top = std::clamp((camera_.target.y - camera_.offset.y / camera_.zoom) * pixelsPerUnit,
-                                 0.0f, static_cast<float>(height));
-    const float bottom = std::clamp((camera_.target.y + (ScreenHeight - camera_.offset.y) / camera_.zoom) *
-                                    pixelsPerUnit, 0.0f, static_cast<float>(height));
-    DrawRectangleLinesEx({x + left, y + top, right - left, bottom - top}, 1.0f, Color{178, 202, 222, 255});
+    if (debugVisible_) {
+        // Convert the camera's screen bounds to world units, then to minimap pixels.
+        const float left = std::clamp((camera_.target.x - camera_.offset.x / camera_.zoom) * pixelsPerUnit,
+                                      0.0f, static_cast<float>(width));
+        const float right = std::clamp((camera_.target.x + (ScreenWidth - camera_.offset.x) / camera_.zoom) *
+                                       pixelsPerUnit, 0.0f, static_cast<float>(width));
+        const float top = std::clamp((camera_.target.y - camera_.offset.y / camera_.zoom) * pixelsPerUnit,
+                                     0.0f, static_cast<float>(height));
+        const float bottom = std::clamp((camera_.target.y + (ScreenHeight - camera_.offset.y) / camera_.zoom) *
+                                        pixelsPerUnit, 0.0f, static_cast<float>(height));
+        DrawRectangleLinesEx({x + left, y + top, right - left, bottom - top}, 1.0f, Color{178, 202, 222, 255});
+    }
 
     for (const FacilityObject& object : objects_) {
-        Color color{};
-        if (object.type == Card && !cards_[CardIndex(object.tile)]) {
-            color = Color{255, 216, 95, 255};
-        } else if (object.type == Terminal) {
-            color = Color{75, 218, 235, 255};
-        } else {
-            continue;
-        }
+        if (object.type != Terminal) continue;
         const Vector2 center = TileMap::TileCenter(object.tile);
-        DrawCircleV({x + center.x * pixelsPerUnit, y + center.y * pixelsPerUnit}, 2.0f, color);
-    }
-    for (int index = 0; index < AbilityCount; ++index) {
-        if (!abilityPickupCollected_[index]) {
-            const Vector2 center = TileMap::TileCenter(AbilityTiles[index]);
-            DrawAbilityPickup(static_cast<AbilityType>(index),
-                              {x + center.x * pixelsPerUnit, y + center.y * pixelsPerUnit}, 2.5f);
-        }
+        DrawCircleV({x + center.x * pixelsPerUnit, y + center.y * pixelsPerUnit},
+                    2.0f, Color{75, 218, 235, 255});
     }
     if (debugVisible_) {
         for (const Guard& guard : guards_) {

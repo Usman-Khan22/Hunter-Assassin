@@ -75,11 +75,11 @@ inline std::string Typed(const std::string& s, float t, float at, float cps) {
 }
 
 // Time dilation: 1 local hour = 70 Earth years, 365.25 days per year.
-constexpr double DaysPerSecond = 70.0 * 365.25 / 3600.0;   // about 7.102
 inline std::string EarthTime(double elapsedSeconds) {
-    double days = elapsedSeconds * DaysPerSecond;
-    int y = (int)floor(days / 365.25);
-    int d = (int)floor(days - y * 365.25);
+    // Tolerate floating-point drift at exact calendar boundaries.
+    const double years = elapsedSeconds * 70.0 / 3600.0 + 1e-10;
+    const int y = static_cast<int>(floor(years));
+    const int d = static_cast<int>(floor((years - y) * 365.25));
     return TextFormat("+%dy %03dd", y, d);
 }
 

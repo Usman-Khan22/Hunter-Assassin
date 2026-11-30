@@ -25,9 +25,10 @@ public:
     void Initialize(const char* fontDirectory);
     void Shutdown();
     void Update(float deltaTime, bool escape = false, bool space = false, int menuKey = 0);
-    void Render() const;
+    void Render(const char* musicNotice = nullptr) const;
     Screen ActiveScreen() const { return screen_; }
     bool ExitRequested() const { return exitRequested_; }
+    bool BriefingFromPause() const { return screen_ == Screen::Intelligence && briefingReturn_ == Screen::Paused; }
     void Pause();
     bool TakeRestart();
     void BeginEnding(MissionStats stats, Vector2 playerScreen);
